@@ -176,6 +176,53 @@ fn unsupported_reason() -> Option<String> {
     }
 }
 
+/// The package manager command that installs an update for this build.
+/// RPM gets `--nosignature`: the updater already verified the artifact's
+/// minisign signature, and Fedora's `%_pkgverify_level` rejects packages
+/// without a distro-trusted GPG signature.
+fn package_command(bundle: Option<BundleType>) -> Option<(&'static str, &'static [&'static str])> {
+    match bundle {
+        Some(BundleType::Rpm) => Some(("rpm", &["-U", "--nosignature"])),
+        Some(BundleType::Deb) => Some(("dpkg", &["-i"])),
+        _ => None,
+    }
+}
+
+fn install_package(bytes: Vec<u8>) -> Result<(), String> {
+    let (tool, args) = package_command(tauri::utils::platform::bundle_type())
+        .ok_or_else(|| unsupported_reason().unwrap_or_else(|| "This copy cannot install updates.".into()))?;
+    let extension = if tool == "rpm" { "rpm" } else { "deb" };
+    let path = std::env::temp_dir().join(format!("noullama-update-{}.{extension}", uuid::Uuid::new_v4()));
+    std::fs::write(&path, &bytes).map_err(|error| format!("The update package could not be written: {error}"))?;
+    let run = |program: &str| {
+        std::process::Command::new(program)
+            .arg(tool)
+            .args(args)
+            .arg(&path)
+            .output()
+    };
+    // One prompt only: pkexec if it exists, otherwise sudo. A failed command
+    // is reported instead of prompting again through another method.
+    let result = match run("pkexec") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => run("sudo"),
+        result => result,
+    };
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let message = [stderr.trim(), stdout.trim()]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or("the package manager returned an error");
+            Err(format!("The update was not installed: {message}"))
+        }
+        Err(error) => Err(format!("The update could not be installed: {error}")),
+    }
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
@@ -480,15 +527,10 @@ pub async fn install_update(
         let result = match result {
             Ok(bytes) => {
                 updates.inner.lock().await.status = Status::Installing;
-                // Waits on the pkexec password prompt.
-                tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+                tauri::async_runtime::spawn_blocking(move || install_package(bytes))
                     .await
                     .map_err(|error| error.to_string())
-                    .and_then(|installed| {
-                        installed.map_err(|error| {
-                            format!("The update was not installed: {error}. If a password prompt appeared, it may have been cancelled.")
-                        })
-                    })
+                    .and_then(|installed| installed)
             }
             Err(message) => Err(message),
         };
@@ -602,5 +644,12 @@ mod tests {
         let current = Version::parse("0.2.0").unwrap();
         let releases = vec![release("v0.3.0-pre", false, true)];
         assert!(pick_release(releases, &current, false, false).is_none());
+    }
+
+    #[test]
+    fn rpm_updates_skip_the_distro_signature_check() {
+        assert_eq!(package_command(Some(BundleType::Rpm)), Some(("rpm", &["-U", "--nosignature"][..])));
+        assert_eq!(package_command(Some(BundleType::Deb)), Some(("dpkg", &["-i"][..])));
+        assert_eq!(package_command(None), None);
     }
 }
