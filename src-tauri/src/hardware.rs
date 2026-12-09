@@ -19,6 +19,9 @@ pub struct Fit {
     pub label: &'static str,
     pub detail: String,
     pub model_bytes: u64,
+    /// The estimate at no context: weights and overhead only.
+    pub min_required_bytes: u64,
+    /// The estimate at the loaded context size, the worst case.
     pub required_bytes: u64,
 }
 
@@ -52,6 +55,12 @@ fn file_bytes<S: AsRef<str>>(path: &str, extras: &[S]) -> Option<u64> {
 /// The memory a model is estimated to need once loaded.
 pub fn estimate_bytes<S: AsRef<str>>(path: &str, extras: &[S], context_size: u32) -> Option<u64> {
     file_bytes(path, extras).map(|bytes| required_bytes(bytes, context_size))
+}
+
+/// The estimate at no context and at `context_size`, from one file read, so
+/// both ends describe the same files even if one vanishes between snapshots.
+pub fn estimate_range_bytes<S: AsRef<str>>(path: &str, extras: &[S], context_size: u32) -> Option<(u64, u64)> {
+    file_bytes(path, extras).map(|bytes| (required_bytes(bytes, 0), required_bytes(bytes, context_size)))
 }
 
 fn required_bytes(model_bytes: u64, context_size: u32) -> u64 {
@@ -96,7 +105,7 @@ pub fn check_shares(mut fit: Fit, gpus: &[(String, u64)], weights: &[f64]) -> Fi
         if share > room {
             fit.level = 3;
             fit.label = "Strained";
-            fit.detail = format!("About {} needed, but this split ratio gives {name} about {}, more than its {} of graphics memory.", gb(fit.required_bytes), gb(share), gb(room));
+            fit.detail = format!("About {} needed, but this split ratio gives {name} about {}, more than its {} of graphics memory.", gb_range(fit.min_required_bytes, fit.required_bytes), gb(share), gb(room));
             break;
         }
     }
@@ -324,18 +333,22 @@ pub fn fit_model_bytes(
     if model_bytes == 0 || hardware.ram_bytes == 0 {
         return None;
     }
+    let min_required_bytes = required_bytes(model_bytes, 0);
     let required_bytes = required_bytes(model_bytes, context_size);
-    let (level, label, detail) = evaluate(required_bytes, hardware, gpu_layers != 0);
+    let (level, label, detail) = evaluate(min_required_bytes, required_bytes, hardware, gpu_layers != 0);
     Some(Fit {
         level,
         label,
         detail,
         model_bytes,
+        min_required_bytes,
         required_bytes,
     })
 }
 
-fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static str, String) {
+fn evaluate(min: u64, max: u64, hardware: &Hardware, offload: bool) -> (u8, &'static str, String) {
+    let need = gb_range(min, max);
+    let required = max;
     // Leave room for the desktop, the runtime and the page cache.
     let ram = (hardware.ram_bytes as f64 * 0.7) as u64;
     if offload {
@@ -347,7 +360,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
                     "Comfortable",
                     format!(
                         "About {} needed. Well inside the {} of graphics memory available.",
-                        gb(required),
+                        need,
                         gb(gpu)
                     ),
                 );
@@ -358,7 +371,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
                     "Capable",
                     format!(
                         "About {} needed of the {} of graphics memory available.",
-                        gb(required),
+                        need,
                         gb(gpu)
                     ),
                 );
@@ -369,7 +382,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
                     "Strained",
                     format!(
                         "About {} needed — more than the {} of graphics memory. It would run from system memory.",
-                        gb(required),
+                        need,
                         gb(gpu)
                     ),
                 );
@@ -379,7 +392,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
                 "Too large",
                 format!(
                     "About {} needed. This machine offers {} of graphics memory and {} of system memory.",
-                    gb(required),
+                    need,
                     gb(gpu),
                     gb(ram)
                 ),
@@ -392,7 +405,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
             "Comfortable",
             format!(
                 "About {} needed. Well inside the {} of system memory available.",
-                gb(required),
+                need,
                 gb(ram)
             ),
         )
@@ -402,7 +415,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
             "Capable",
             format!(
                 "About {} needed of the {} of system memory available.",
-                gb(required),
+                need,
                 gb(ram)
             ),
         )
@@ -412,7 +425,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
             "Strained",
             format!(
                 "About {} needed of the {} of system memory available. Expect slow responses.",
-                gb(required),
+                need,
                 gb(ram)
             ),
         )
@@ -422,7 +435,7 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
             "Too large",
             format!(
                 "About {} needed. This machine offers about {} of system memory.",
-                gb(required),
+                need,
                 gb(ram)
             ),
         )
@@ -431,6 +444,17 @@ fn evaluate(required: u64, hardware: &Hardware, offload: bool) -> (u8, &'static 
 
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// "6.5–7.9 GB", or one figure when both ends round to the same tenth.
+fn gb_range(min: u64, max: u64) -> String {
+    let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let (min, max) = (format!("{:.1}", gib(min)), format!("{:.1}", gib(max)));
+    if min == max {
+        format!("{max} GB")
+    } else {
+        format!("{min}–{max} GB")
+    }
 }
 
 fn probe() -> Hardware {
@@ -625,40 +649,40 @@ mod tests {
     #[test]
     fn gpu_fit_levels_follow_available_graphics_memory() {
         let hw = machine(32, Some(12));
-        assert_eq!(evaluate(2_000_000_000, &hw, true).0, 1);
-        assert_eq!(evaluate(9_000_000_000, &hw, true).0, 2);
-        assert_eq!(evaluate(15_000_000_000, &hw, true).0, 3);
-        assert_eq!(evaluate(40_000_000_000, &hw, true).0, 4);
+        assert_eq!(evaluate(2_000_000_000, 2_000_000_000, &hw, true).0, 1);
+        assert_eq!(evaluate(9_000_000_000, 9_000_000_000, &hw, true).0, 2);
+        assert_eq!(evaluate(15_000_000_000, 15_000_000_000, &hw, true).0, 3);
+        assert_eq!(evaluate(40_000_000_000, 40_000_000_000, &hw, true).0, 4);
     }
 
     #[test]
     fn cpu_fit_levels_follow_system_memory() {
         let hw = machine(16, None);
-        assert_eq!(evaluate(3_000_000_000, &hw, true).0, 1);
-        assert_eq!(evaluate(8_000_000_000, &hw, true).0, 2);
-        assert_eq!(evaluate(11_000_000_000, &hw, true).0, 3);
-        assert_eq!(evaluate(20_000_000_000, &hw, true).0, 4);
+        assert_eq!(evaluate(3_000_000_000, 3_000_000_000, &hw, true).0, 1);
+        assert_eq!(evaluate(8_000_000_000, 8_000_000_000, &hw, true).0, 2);
+        assert_eq!(evaluate(11_000_000_000, 11_000_000_000, &hw, true).0, 3);
+        assert_eq!(evaluate(20_000_000_000, 20_000_000_000, &hw, true).0, 4);
     }
 
     #[test]
     fn disabling_offload_ignores_graphics_memory() {
         let hw = machine(32, Some(24));
-        assert_eq!(evaluate(2_000_000_000, &hw, false).0, 1);
-        assert_eq!(evaluate(20_000_000_000, &hw, false).0, 3);
-        assert_eq!(evaluate(30_000_000_000, &hw, false).0, 4);
+        assert_eq!(evaluate(2_000_000_000, 2_000_000_000, &hw, false).0, 1);
+        assert_eq!(evaluate(20_000_000_000, 20_000_000_000, &hw, false).0, 3);
+        assert_eq!(evaluate(30_000_000_000, 30_000_000_000, &hw, false).0, 4);
     }
 
     #[test]
     fn detail_mentions_the_budget_that_applies() {
         let gpu = machine(32, Some(12));
-        assert!(evaluate(15_000_000_000, &gpu, true)
+        assert!(evaluate(15_000_000_000, 15_000_000_000, &gpu, true)
             .2
             .contains("system memory"));
         let ram = machine(16, None);
-        assert!(evaluate(11_000_000_000, &ram, true)
+        assert!(evaluate(11_000_000_000, 11_000_000_000, &ram, true)
             .2
             .contains("system memory"));
-        assert!(evaluate(2_000_000_000, &gpu, true)
+        assert!(evaluate(2_000_000_000, 2_000_000_000, &gpu, true)
             .2
             .contains("graphics memory"));
     }
@@ -679,5 +703,36 @@ mod tests {
         assert_eq!(fit.model_bytes, 2_000_000_000);
         assert_eq!(fit.level, 1);
         assert_eq!(fit.label, "Comfortable");
+    }
+
+    #[test]
+    fn fit_detail_shows_a_range_from_no_context_to_full_context() {
+        let hw = machine(32, Some(12));
+        let fit = fit_model_bytes(2_000_000_000, 8192, 99, &hw).unwrap();
+        assert!(fit.min_required_bytes < fit.required_bytes);
+        let min = fit.min_required_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let max = fit.required_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(fit.detail.contains(&format!("{min:.1}–{max:.1} GB")), "{}", fit.detail);
+    }
+
+    #[test]
+    fn gb_range_never_shows_the_same_tenth_twice() {
+        let bytes = |gib: f64| (gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        // The ends differ by 0.08 GiB across the rounding boundary, so both print 7.0.
+        assert_eq!(gb_range(bytes(6.96), bytes(7.04)), "7.0 GB");
+        assert_eq!(gb_range(bytes(6.9), bytes(7.0)), "6.9–7.0 GB");
+    }
+
+    #[test]
+    fn range_estimate_comes_from_one_file_read() {
+        let dir = std::env::temp_dir().join(format!("noullama-range-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.gguf");
+        std::fs::write(&file, vec![0u8; 1_000_000]).unwrap();
+        let (min, max) = estimate_range_bytes::<&str>(file.to_str().unwrap(), &[], 8192).unwrap();
+        assert_eq!(min, required_bytes(1_000_000, 0));
+        assert_eq!(max, required_bytes(1_000_000, 8192));
+        assert!(min < max);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

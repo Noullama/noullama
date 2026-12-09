@@ -92,11 +92,11 @@ Every answer has the same four fields:
 | `.confidence` | how sure the model is, 0 to 1 | same | same |
 | `.label` | the picked option, same as `.value` | the most likely level's text, e.g. `"Today"` | `None` |
 
-`.label` saves looking a Score's level up yourself: `print(answer.label)` instead of `levels[int(answer.value)]`. It comes from the levels you sent, and is `None` for a level you left as `None`. For Winnow models, whose `.value` is a weighted average, it's the level with the highest chance.
+`.label` saves looking a Score's level up yourself: `print(answer.label)` instead of `levels[int(answer.value)]`. It comes from the levels you sent, and is `None` for a level you left as `None`. For non-native models, whose `.value` is a weighted average, it's the level with the highest chance.
 
 Native models only send the yes chance for `Noul`, so the client works out `.probabilities` and `.confidence` from it.
 
-Native and Winnow models count `Score` and `confidence` differently. Native models give the most likely level and its chance. Winnow models give a weighted average level and an entropy-based confidence. The client shows what the model sends.
+Native and non-native models count `Score` and `confidence` differently. Native models give the most likely level and its chance. Non-native models give a weighted average level and an entropy-based confidence. The client shows what the model sends.
 
 The decision as a whole has these:
 
@@ -123,7 +123,7 @@ decision = nl.decide(
 
 - **What you can pass:** a file path (a string or a `Path`), raw `bytes`, or a `data:image/...;base64,...` URL, which is sent as is. A list can hold several.
 - **Image types:** PNG, JPEG, GIF, BMP and WebP are recognised from their contents, whatever the file is called. Anything else is sent by its file extension (such as `.tiff`) without checking what's inside, so a wrongly named file reaches the model and fails there.
-- **The model needs a projector:** turn on **Multimodal projector** on the Loading tab before loading the model. Winnow (Prompt layout) models are text only and answer with an error.
+- **The model needs a projector:** turn on **Multimodal projector** on the Loading tab before loading the model. Non-native models are text only and answer with an error.
 - **Not remembered:** Keep context doesn't keep images. Each call only sees the images you pass to it.
 - **Errors:** a file the client can't recognise raises `ValueError` before anything is sent.
 
@@ -233,7 +233,7 @@ Every exception has `.message` (the app's own wording) and `.status` (the HTTP s
 
 ## Tested with
 
-Noullama 0.5.4.
+Noullama 0.5.5.
 
 ## License
 

@@ -369,6 +369,9 @@ main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; }
   border-radius: var(--r-small);
 }
 .segmented button:hover:enabled { color: var(--text); }
+/* Auto is the safe default: a soft tint marks it until the user picks something else. */
+.segmented button.suggested { color: var(--accent); background: rgb(185 168 240 / 10%); }
+.segmented button.suggested:hover:enabled { color: var(--accent-hover); background: rgb(185 168 240 / 16%); }
 .segmented button.on, .segmented button.on:hover { color: var(--accent-ink); }
 /* Keep the labels legible against both surfaces while the pill moves underneath. */
 .segmented[data-indicator-moving] button:is(:enabled, :disabled) { color: white; mix-blend-mode: difference; }

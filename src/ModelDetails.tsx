@@ -5,11 +5,15 @@ export type MemoryUse = { process_bytes: number | null; used_bytes: number | nul
 type Props = {
   name: string; status: string; path: string; device: string | null; projector: string | null; mtp: string | null;
   contextSize: number; gpuLayers: number; runtime: string; endpoint: string | null;
-  memory: MemoryUse | null; estimate: number | null; gpuName: string | null;
+  memory: MemoryUse | null; estimate: number | null; estimateMin: number | null; gpuName: string | null;
   // The loaded model shown, to pick its share of graphics memory, and how many are loaded.
   modelId: string | null; loadedCount: number;
 };
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+const gbRange = (min: number, max: number) => {
+  const a = (min / 1024 ** 3).toFixed(1), b = (max / 1024 ** 3).toFixed(1);
+  return a === b ? `${b} GB` : `${a}–${b} GB`;
+};
 
 function Meter({ label, value, total, strong }: { label: string; value: number; total: number; strong?: boolean }) {
   return <div className="meter">
@@ -40,7 +44,7 @@ export function ModelDetails(props: Props) {
         {props.loadedCount > 1 && memory?.process_bytes != null && <Meter label={`All ${props.loadedCount} loaded models`} value={memory.process_bytes} total={total}/>}
         {memory?.used_bytes != null && <Meter label="In use on the GPU" value={memory.used_bytes} total={total}/>}
       </> : <p>{!memory ? 'Reading usage…' : props.gpuName ? 'Live usage is not available for this GPU.' : 'No graphics card found. The model runs from system memory.'}</p>}
-      {props.estimate != null && <p>Estimated need for this model: about {gb(props.estimate)}.</p>}
+      {props.estimate != null && <p>Estimated need for this model: about {props.estimateMin != null ? gbRange(props.estimateMin, props.estimate) : gb(props.estimate)}.</p>}
     </div>
   </div>;
 }

@@ -29,7 +29,7 @@ pub struct Settings {
     pub mtp_path: String,
     // How decisions are read: "auto" (from the GGUF's metadata), "native"
     // (llama.cpp's /v1/systemone) or "winnow" (Winnow's prompt layout).
-    // The UI labels them "Auto", "Built-in" and "Prompt layout".
+    // The UI labels them "Auto", "Built-in" and "Non-native model".
     pub decision_mode: String,
     pub context_size: u32,
     pub gpu_layers: i32,
@@ -963,7 +963,7 @@ impl AppState {
         let session = instance.session.clone();
         if let Some(readout) = session.readout.get() {
             if has_images(&payload) {
-                return Err(Other("Images are not supported for this model yet: it is read through the Prompt layout (Winnow), which is text only.".into()));
+                return Err(Other("Images are not supported for this model yet: it is read by prompting the model, which is text only.".into()));
             }
             let server = crate::decision::Server { client: &self.local_client, port: session.port, key: &session.key };
             let redact = |e: String| e.replace(&session.key, "[redacted]");
@@ -1300,7 +1300,7 @@ pub async fn state_snapshot(state: &AppState) -> Result<Value, String> {
         let model = instance.model();
         let history = instance.context.lock().await;
         let extras = instance_extras(&instance.settings);
-        let required = crate::hardware::estimate_bytes(instance.path(), &extras, instance.settings.context_size);
+        let estimate = crate::hardware::estimate_range_bytes(instance.path(), &extras, instance.settings.context_size);
         let (name, _) = state.api_names(instance.path()).await;
         let api_names: Vec<&str> = routes.iter().filter(|r| r.instance.as_deref() == Some(&instance.id) && !r.fallthrough).map(|r| r.name.as_str()).collect();
         loaded.push(json!({
@@ -1311,7 +1311,8 @@ pub async fn state_snapshot(state: &AppState) -> Result<Value, String> {
             "projector": model.projector, "mmproj_path": instance.settings.mmproj_path,
             "mtp": model.mtp, "mtp_path": instance.settings.mtp_path, "layout": model.layout,
             "ready": instance.is_ready(), "verifying": verifying_status(instance, &jobs), "context_size": instance.settings.context_size,
-            "gpu_layers": crate::devices::gpu_layers(&instance.settings), "required_bytes": required,
+            "gpu_layers": crate::devices::gpu_layers(&instance.settings), "required_bytes": estimate.map(|(_, max)| max),
+            "min_required_bytes": estimate.map(|(min, _)| min),
             "context": {"entries": history.len(), "last_flushed": history.last_flushed}, "keep_context": instance.keeps_context(),
             "settings": instance.settings,
         }));
@@ -2129,7 +2130,7 @@ async fn prepare_and_poll(state: &AppState, instance: &Arc<Instance>, checked_de
                         return Err("Runtime did not advertise built-in decision support. Use a decision GGUF and a compatible llama.cpp build, or set Decision mode to Auto in Loading.".into());
                     }
                     None => {
-                        return Err("This model has no built-in decision support, and Noullama has no prompt layout for it. Winnow GGUFs are read through the Prompt layout (Winnow); if this is a Winnow model under another name, set Decision mode to Prompt layout in Loading.".into());
+                        return Err("This model has no built-in decision support, and Noullama does not know how to prompt it. If it is a non-native decision model, set Decision mode to Non-native model in Loading.".into());
                     }
                 };
                 if layout == crate::decision::Layout::Winnow && session.readout.get().is_none() {
@@ -2966,7 +2967,7 @@ mod tests {
         let instance = insert_test_instance(&state, "/m/a.gguf", true).await;
         let value = state_snapshot(&state).await.unwrap();
         // Every field the frontend's Instance and Route types read.
-        for key in ["id", "name", "label", "path", "device", "runtime_path", "projector", "mmproj_path", "mtp", "mtp_path", "layout", "ready", "context_size", "gpu_layers", "required_bytes", "context", "settings"] {
+        for key in ["id", "name", "label", "path", "device", "runtime_path", "projector", "mmproj_path", "mtp", "mtp_path", "layout", "ready", "context_size", "gpu_layers", "required_bytes", "min_required_bytes", "context", "settings"] {
             assert!(value["instances"][0].get(key).is_some(), "instances[0] lacks {key}");
         }
         assert!(value["instances"][0]["settings"]["gpu_layers"].is_number());

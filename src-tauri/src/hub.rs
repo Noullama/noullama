@@ -184,6 +184,36 @@ pub fn decision_metadata(model: &Value) -> bool {
         })
 }
 
+/// How a repository's decision models are read, from the GGUF metadata Hugging
+/// Face parses plus the Winnow tag or file name Noullama detects locally.
+/// `unknown` means the repo has a decision tag but its GGUF block has no
+/// decision_type; that block can describe an MTP head, so it is not always the
+/// main model.
+fn decision_kind(model: &Value) -> &'static str {
+    if model["gguf"]["decision_type"]
+        .as_str()
+        .is_some_and(|kind| !kind.trim().is_empty())
+    {
+        return "native";
+    }
+    let winnow = model["tags"].as_array().is_some_and(|tags| {
+        tags.iter()
+            .filter_map(Value::as_str)
+            .any(|tag| tag.eq_ignore_ascii_case("winnow"))
+    }) || model["siblings"].as_array().is_some_and(|files| {
+        files
+            .iter()
+            .filter_map(|file| file["rfilename"].as_str())
+            .filter(|name| name.ends_with(".gguf"))
+            .any(|name| name.to_lowercase().contains("winnow"))
+    });
+    if winnow {
+        "non-native"
+    } else {
+        "unknown"
+    }
+}
+
 fn valid_repo(repo: &str) -> bool {
     let parts: Vec<_> = repo.split('/').collect();
     parts.len() == 2
@@ -877,7 +907,7 @@ pub async fn inspect_model(
         gpu_layers.unwrap_or(settings.gpu_layers),
         crate::hardware::hardware(),
     );
-    Ok(json!({"repo": repo, "sha": model["sha"], "files": files, "tags": model["tags"]}))
+    Ok(json!({"repo": repo, "sha": model["sha"], "files": files, "tags": model["tags"], "decision": decision_kind(&model)}))
 }
 
 #[tauri::command]
@@ -1614,6 +1644,21 @@ mod tests {
         assert_eq!(download.downloaded_bytes, 67_800_000);
         std::fs::remove_dir_all(base).unwrap();
     }
+    #[test]
+    fn decision_kind_reads_hub_metadata() {
+        assert_eq!(decision_kind(&json!({"gguf": {"decision_type": "lfm3-d1"}})), "native");
+        assert_eq!(decision_kind(&json!({"tags": ["winnow"], "siblings": []})), "non-native");
+        assert_eq!(
+            decision_kind(&json!({"gguf": {"architecture": "gemma4-assistant"}, "siblings": [{"rfilename": "gguf/Winnow-E4B-Q8_0.gguf"}]})),
+            "non-native"
+        );
+        assert_eq!(decision_kind(&json!({"tags": ["decision-model"], "gguf": {}})), "unknown");
+        // The GGUF block can be an MTP head, so its missing decision_type is not proof either way.
+        assert_eq!(decision_kind(&json!({"tags": ["system-one"], "gguf": {"architecture": "gemma4-assistant"}})), "unknown");
+        // Only a GGUF sibling named for Winnow counts, not another file in the repo.
+        assert_eq!(decision_kind(&json!({"tags": ["decision-model"], "siblings": [{"rfilename": "Winnow-README.md"}]})), "unknown");
+    }
+
     #[test]
     fn metadata_excludes_chat_and_includes_unlisted_decision_models() {
         assert!(decision_metadata(&json!({"tags":["gguf","decision"]})));

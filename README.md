@@ -93,7 +93,7 @@ When on, a model's earlier decisions are added to each new request, so it can ta
 
 **Models** lists the GGUF files on your machine.
 
-- Chips show what each file supports: **Vision available**, **MTP available**, **Prompt layout (Winnow)** or **Not a decision model**.
+- Chips show what each file supports: **Vision available**, **MTP available**, **Non-native model** or **Not a decision model**.
 - Click a row to select it and open **Loading**.
 - **Model download directory** sets where new downloads go. Existing files stay where they are.
 
@@ -117,6 +117,7 @@ When on, a model's earlier decisions are added to each new request, so it can ta
 Find and download decision models from Hugging Face.
 
 - Search finds repositories tagged `decision`, `decision-model` or `system-one`. Type `organization/repository` to open one directly.
+- Selecting a repository shows whether it is **Native** (built-in decision support) or **Non-native** (Noullama prompts the model). If its Hub metadata has no `decision_type`, the header says so instead of guessing.
 - Each GGUF has a **Download** button. Several files can download at once, and the floating **Downloads** card follows you to other tabs.
 - Downloads use the [`hf` CLI](https://huggingface.co/docs/huggingface_hub/guides/cli). If it isn't on your PATH, set its location in **Runtime → Connection**.
 - Public models need no login. For gated ones, Noullama uses your `hf auth login` session or `HF_TOKEN`, or a token you paste for this session only. A pasted token is never written to disk.
@@ -136,7 +137,7 @@ Load models and choose how each one runs. The **Load a model** panel has four se
 - **Behaviour:** **Decision mode** (see [Decision modes](#decision-modes)) and the default for **Keep context**.
 - **Runtime:** which llama.cpp build is used. You change it in the Runtime tab.
 
-The memory-fit badge at the top is an estimate. It doesn't tell you whether the model and runtime work together.
+The memory-fit badge at the top is an estimate. Its text gives a range from no context to the configured context size. It doesn't tell you whether the model and runtime work together.
 
 **Running several models:**
 
@@ -196,10 +197,10 @@ It needs a llama.cpp build with MTP support. Decision answers are short, so the 
 | Mode | How it works |
 | --- | --- |
 | **Built-in** | The model and llama.cpp answer decisions themselves (`/v1/systemone`). Needs a decision GGUF and a compatible build. |
-| **Prompt layout** | For Winnow models. Noullama builds the prompt and reads the probability of each answer label. Text only. |
-| **Auto** (default) | Prompt layout for Gemma 4 models with `winnow` in the name, otherwise Built-in. |
+| **Non-native model** | For models without built-in decision support. Noullama builds the prompt and reads the probability of each answer label. Text only. |
+| **Auto** (default) | Recommended. Non-native model when the model needs it, otherwise Built-in. |
 
-Both modes return the same response shape. They count `score` and `confidence` differently, though: Built-in gives the most likely level, and Prompt layout a weighted average. A Winnow request can set its own temperature with `"winnow": {"temperature": 1.2}`.
+Both modes return the same response shape. They count `score` and `confidence` differently, though: Built-in gives the most likely level, and Non-native model a weighted average. A non-native request can set its own temperature with `"winnow": {"temperature": 1.2}`.
 
 ## Local API
 
