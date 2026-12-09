@@ -58,6 +58,9 @@ pub struct Offer {
     pub notes: String,
     pub page: String,
     pub prerelease: bool,
+    /// The installed build is too old for an in-place install, so the
+    /// installer must be run once.
+    pub installer_required: bool,
 }
 
 #[derive(Default)]
@@ -149,6 +152,7 @@ fn pick_release(
                     notes: release.body.unwrap_or_default(),
                     page: release.html_url,
                     prerelease,
+                    installer_required: false,
                 },
                 version,
                 manifest,
@@ -228,6 +232,14 @@ struct Manifest {
     version: String,
     #[serde(default)]
     notes: Option<String>,
+    /// The oldest build that can install this release in place.
+    #[serde(default)]
+    in_app_min_version: Option<String>,
+}
+
+/// Whether the installed build is too old to install this release in place.
+fn installer_required(current: &Version, minimum: Option<Version>) -> bool {
+    minimum.is_some_and(|minimum| *current < minimum)
 }
 
 async fn read_manifest_version(
@@ -246,6 +258,13 @@ async fn read_manifest_version(
         .map_err(|error| format!("The update manifest is not valid: {error}"))?;
     let version = Version::parse(manifest.version.trim_start_matches('v'))
         .map_err(|error| format!("The update manifest has an invalid version: {error}"))?;
+    let needs_installer = installer_required(
+        current,
+        manifest
+            .in_app_min_version
+            .as_deref()
+            .and_then(|minimum| Version::parse(minimum.trim_start_matches('v')).ok()),
+    );
     Ok((version > *current).then(|| {
         (
             None,
@@ -254,9 +273,27 @@ async fn read_manifest_version(
                 version: version.to_string(),
                 notes: manifest.notes.unwrap_or_default(),
                 page: String::new(),
+                installer_required: needs_installer,
             },
         )
     }))
+}
+
+/// The manifest's `in_app_min_version`, if it has one and can be read.
+async fn manifest_in_app_min(url: &str) -> Option<String> {
+    let manifest = reqwest::Client::new()
+        .get(url)
+        .header("User-Agent", "noullama-updater")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Manifest>()
+        .await
+        .ok()?;
+    manifest.in_app_min_version
 }
 
 fn now() -> u64 {
@@ -299,7 +336,7 @@ impl Updates {
     /// that cannot install updates still learns about the newer version.
     async fn find(&self, app: &AppHandle) -> Result<Option<(Option<Update>, Offer)>, String> {
         let current = app.package_info().version.clone();
-        let (manifest, offer) = match std::env::var(MANIFEST_OVERRIDE) {
+        let (manifest, mut offer) = match std::env::var(MANIFEST_OVERRIDE) {
             Ok(url) if !url.is_empty() => (url, None),
             _ => {
                 let include = self
@@ -328,6 +365,15 @@ impl Updates {
                 }
             }
         };
+        let needs_installer = installer_required(
+            &current,
+            manifest_in_app_min(&manifest)
+                .await
+                .and_then(|minimum| Version::parse(minimum.trim_start_matches('v')).ok()),
+        );
+        if let Some(offer) = offer.as_mut() {
+            offer.installer_required = needs_installer;
+        }
         if unsupported_reason().is_some() {
             // The updater would look for a generic `linux-x86_64` package,
             // which releases do not ship, so only the version is read.
@@ -366,6 +412,7 @@ impl Updates {
                 prerelease: Version::parse(&update.version)
                     .map(|version| !version.pre.is_empty())
                     .unwrap_or(false),
+                installer_required: needs_installer,
             });
             (Some(update), offer)
         }))
@@ -490,6 +537,9 @@ pub async fn install_update(
         if !matches!(inner.status, Status::Available | Status::Error { .. }) {
             return Err("An update is already being checked or installed.".into());
         }
+        if inner.offer.as_ref().is_some_and(|offer| offer.installer_required) {
+            return Err("This update changes how Noullama installs updates. Close Noullama and run: curl -fsSL https://noullama.dev/install.sh | sh".into());
+        }
         let update = inner
             .pending
             .clone()
@@ -606,6 +656,14 @@ mod tests {
                 .version,
             "0.3.1"
         );
+    }
+
+    #[test]
+    fn installer_required_for_older_builds() {
+        let minimum = Some(Version::parse("0.5.5").unwrap());
+        assert!(installer_required(&Version::parse("0.5.4").unwrap(), minimum.clone()));
+        assert!(!installer_required(&Version::parse("0.5.5").unwrap(), minimum));
+        assert!(!installer_required(&Version::parse("0.5.4").unwrap(), None));
     }
 
     #[test]

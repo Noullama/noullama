@@ -11,7 +11,7 @@ export type UpdateStatus =
   | { kind: 'idle' } | { kind: 'checking' } | { kind: 'up_to_date' } | { kind: 'available' }
   | { kind: 'downloading'; received: number; total: number | null } | { kind: 'installing' }
   | { kind: 'error'; message: string };
-export type UpdateOffer = { version: string; notes: string; page: string; prerelease: boolean };
+export type UpdateOffer = { version: string; notes: string; page: string; prerelease: boolean; installer_required: boolean };
 export type UpdateView = {
   current_version: string; include_prereleases: boolean; check_on_launch: boolean; unsupported: string | null;
   status: UpdateStatus; offer: UpdateOffer | null; checked_at: number | null;
@@ -30,6 +30,7 @@ export function UpdatesDialog({ open, view, onClose, onCheck, onInstall, onPrefs
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { status, offer } = view;
+  const installerRequired = offer?.installer_required ?? false;
   const working = status.kind === 'checking' || status.kind === 'downloading' || status.kind === 'installing';
   const showWorking = useDelayedPending(working);
   const installing = status.kind === 'downloading' || status.kind === 'installing';
@@ -66,11 +67,13 @@ export function UpdatesDialog({ open, view, onClose, onCheck, onInstall, onPrefs
       <Toggle checked={view.include_prereleases} locked={working} onChange={value => onPrefs(value, view.check_on_launch)} label="Include pre-releases"/>
       <Toggle checked={view.check_on_launch} locked={working} onChange={value => onPrefs(view.include_prereleases, value)} label="Check when noullama starts"/>
     </div>
-    <Reveal open={offer && !view.unsupported}>{offer && !view.unsupported && <p className="updates-hint">Installing unloads the model, stops the local API, and restarts noullama.</p>}</Reveal>
+    <Reveal open={offer && !view.unsupported}>{offer && !view.unsupported && (installerRequired
+      ? <p className="updates-hint installer-required">This update changes how Noullama installs updates. Close Noullama and run <code>curl -fsSL https://noullama.dev/install.sh | sh</code>.</p>
+      : <p className="updates-hint">Installing unloads the model, stops the local API, and restarts noullama.</p>)}</Reveal>
     <div className="quit-dialog-actions">
       <button className="secondary" {...busyButton(installing, false, false)} onClick={onClose}>Close</button>
       <button className="secondary" {...busyButton(working || prefsSaving, false, status.kind === 'checking')} onClick={onCheck}>Check now</button>
-      <Reveal open={offer && !view.unsupported} className="inline-reveal">{offer && !view.unsupported && <button className="primary" {...busyButton(working || prefsSaving, false, installing)} onClick={onInstall}>{installing && showWorking ? 'Installing…' : 'Install and restart'}</button>}</Reveal>
+      <Reveal open={offer && !view.unsupported} className="inline-reveal">{offer && !view.unsupported && <button className="primary" {...busyButton(working || prefsSaving, installerRequired, installing)} title={installerRequired ? 'This update needs the installer' : undefined} onClick={onInstall}>{installing && showWorking ? 'Installing…' : 'Install and restart'}</button>}</Reveal>
     </div>
   </dialog>;
 }

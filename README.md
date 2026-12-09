@@ -356,6 +356,8 @@ If you replaced a file on purpose, press **Accept new sha256** in Library.
 - **Check when noullama starts** checks shortly after launch. It never installs anything on its own.
 - **Include pre-releases** offers pre-release versions too.
 
+The dialog shows the full release notes before you install. If a release changes how updates are installed, **Install and restart** is disabled; close Noullama and run `curl -fsSL https://noullama.dev/install.sh | sh` once. In-app updates resume after that release.
+
 Only copies installed from the `.deb` or `.rpm` can update themselves. Builds from source must be updated by hand.
 
 ## Where files live

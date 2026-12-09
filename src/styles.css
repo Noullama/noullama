@@ -677,8 +677,10 @@ label small { font-weight: 400; line-height: 1.6; }
 .update-offer { margin-top: 14px; padding: 14px; border-radius: 12px; background: var(--well); border: 1px solid var(--edge); }
 .update-offer-head { display: flex; align-items: center; gap: 10px; }
 .update-offer-head a { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--accent); }
-.update-notes { margin-top: 10px; max-height: 200px; overflow: auto; white-space: pre-wrap; font: 12.5px/1.6 var(--mono); color: var(--text-secondary); }
+.update-notes { margin-top: 10px; max-height: none; overflow: visible; white-space: pre-wrap; font: 12.5px/1.6 var(--mono); color: var(--text-secondary); }
 .update-unsupported, .updates-hint { margin-top: 14px; font-size: 13px; line-height: 1.6; color: var(--muted); }
+.updates-hint.installer-required { color: var(--warn); }
+.updates-hint.installer-required code { display: inline-block; margin-top: 6px; padding: 3px 6px; border-radius: 6px; background: var(--well); color: var(--text); }
 .updates-prefs { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 18px 0 0 -6px; }
 .updates-dialog .quit-dialog-actions { justify-content: flex-end; }
 .author-logo { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; overflow: hidden; border-radius: 10px; background: var(--raised); color: var(--text-secondary); font-size: 12px; font-weight: 600; }

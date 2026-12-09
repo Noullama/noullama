@@ -82,6 +82,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-packages
@@ -94,12 +98,14 @@ jobs:
         run: |
           deb=$(find packages -type f -name '*.deb')
           rpm=$(find packages -type f -name '*.rpm')
+          in_app_min=$(tr -d '[:space:]' < in-app-min-version)
           jq -n \
             --arg version "$(echo "${GITHUB_REF_NAME#v}" | sed -E 's/-(pre|nightly)$//')" \
+            --arg in_app_min "$in_app_min" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg deb_url "$BASE/$(basename "$deb")" --rawfile deb_sig "$deb.sig" \
             --arg rpm_url "$BASE/$(basename "$rpm")" --rawfile rpm_sig "$rpm.sig" \
-            '{version: $version, pub_date: $date, notes: "",
+            '{version: $version, in_app_min_version: $in_app_min, pub_date: $date, notes: "",
               platforms: {
                 "linux-x86_64-deb": {url: $deb_url, signature: ($deb_sig | rtrimstr("\n"))},
                 "linux-x86_64-rpm": {url: $rpm_url, signature: ($rpm_sig | rtrimstr("\n"))}}}' \
@@ -115,3 +121,10 @@ jobs:
           gh release create "$GITHUB_REF_NAME" $prerelease \
             --title "$GITHUB_REF_NAME" --generate-notes \
             $(find packages -type f \( -name '*.deb' -o -name '*.rpm' \)) packages/latest.json
+          version=$(echo "${GITHUB_REF_NAME#v}" | sed -E 's/-(pre|nightly)$//')
+          in_app_min=$(tr -d '[:space:]' < in-app-min-version)
+          if [ "$in_app_min" = "$version" ]; then
+            body=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)
+            note='Updating from an older version: this release changes how Noullama installs updates. Close Noullama and run curl -fsSL https://noullama.dev/install.sh | sh once. In-app updates resume after this release.'
+            gh release edit "$GITHUB_REF_NAME" --notes "$(printf '%s\n\n%s' "$note" "$body")"
+          fi
