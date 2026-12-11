@@ -6,7 +6,9 @@
 //! models trained to answer with a letter label. For them Noullama builds
 //! Winnow's own prompt (`winnow-v1`, ported from Ollaya's spec of Winnow's
 //! `protocol.h`) and reads the next-token probabilities of the option labels
-//! from a stock llama-server:
+//! from a stock llama-server. StartLux GGUFs (Qwen backbone, no decision
+//! key either) answer through the same letter readout, so Auto detects
+//! them by name and uses this layout for them too:
 //!
 //! ```text
 //! prefix = "<|turn>system\n" SYSTEM "<turn|>\n<|turn>user\nState:\n" safe(state) "\n"
@@ -59,16 +61,88 @@ pub fn detect(info: &crate::gguf::Info, file_name: &str) -> Option<Layout> {
         return None;
     }
     let names = format!("{} {}", info.name, file_name).to_lowercase();
-    (info.architecture.starts_with("gemma4") && names.contains("winnow")).then_some(Layout::Winnow)
+    // Winnow needs its Gemma 4 prompt. StartLux models are trained to answer
+    // the same letter readout from a generative backbone (verified working
+    // through this layout on Qwen-architecture GGUFs), so the name alone —
+    // carried in `general.name` even when the file is renamed — suffices.
+    ((info.architecture.starts_with("gemma4") && names.contains("winnow")) || names.contains("startlux"))
+        .then_some(Layout::Winnow)
+}
+
+/// The layout Auto settles on from the GGUF's own metadata alone: Built-in
+/// when the file declares a decision type, otherwise Non-native. Auto
+/// defaults to prompting (readiness may still prefer Built-in when the
+/// runtime build advertises it — see `runtime.rs`): a prompted letter
+/// readout works for the many decision models trained outside the native
+/// format, where attempting Built-in on a build without their support
+/// would simply fail. An MTP head is not a model, so it settles on nothing.
+pub fn auto_layout(info: &crate::gguf::Info) -> Option<Layout> {
+    if info.is_mtp_head() {
+        None
+    } else if info.native_decisions {
+        Some(Layout::Native)
+    } else {
+        Some(Layout::Winnow)
+    }
 }
 
 /// The layout for a model file under the user's Decision mode setting:
-/// `auto` reads the file; `native` and `winnow` force one.
+/// `auto` reads the file — a layout the file itself declares or is known
+/// for (`detect`), otherwise the Non-native default (`auto_layout`);
+/// `native` and `winnow` force one.
 pub fn resolve(mode: &str, path: &str) -> Option<Layout> {
     match mode {
         "native" => Some(Layout::Native),
         "winnow" => Some(Layout::Winnow),
-        _ => crate::gguf::info(path).and_then(|info| detect(&info, &file_name(path))),
+        _ => crate::gguf::info(path).and_then(|info| {
+            if info.is_mtp_head() {
+                None
+            } else {
+                detect(&info, &file_name(path)).or_else(|| auto_layout(&info))
+            }
+        }),
+    }
+}
+
+/// The one thing the GGUF's own metadata rules out before the runtime is
+/// spawned: a file that is only MTP draft layers can never be a decision
+/// model, in any mode. Everything else is attempted — a forced mode the
+/// metadata argues against still loads (see `forced_mode_warning`), because
+/// the runtime build is the authority: some builds advertise decisions for
+/// GGUFs without the key this parse expects, and readiness then accepts
+/// them, while a build that does not is rejected there with its own error.
+pub fn preflight(info: Option<&crate::gguf::Info>) -> Result<(), String> {
+    if info.is_some_and(|info| info.is_mtp_head()) {
+        return Err("Cannot load: this file is an MTP head (draft layers only), not a model. Select the model it drafts for, then choose this file as that model's MTP head in Loading. Nothing was loaded.".into());
+    }
+    Ok(())
+}
+
+/// Why a forced mode looks wrong for this GGUF, as a log warning — the load
+/// is attempted anyway (see `preflight`), so this only explains what to
+/// check first if the answers or readiness look wrong.
+pub fn forced_mode_warning(mode: &str, info: Option<&crate::gguf::Info>) -> Option<String> {
+    let info = info?;
+    // The architecture (and its decision key) as the user will read them
+    // in the warning below.
+    let arch = if info.architecture.is_empty() {
+        "(none declared)".to_owned()
+    } else {
+        format!("`{}`", info.architecture)
+    };
+    let decision_key = if info.architecture.is_empty() {
+        "decision.type".to_owned()
+    } else {
+        format!("{}.decision.type", info.architecture)
+    };
+    match mode {
+        "native" if !info.native_decisions => Some(format!(
+            "Decision mode is set to Built-in, but this GGUF declares no `{decision_key}`. Loading anyway: the runtime build may still serve decisions for it, and if it does not, readiness will refuse it rather than guess."
+        )),
+        "winnow" if !info.architecture.starts_with("gemma4") && !info.name.to_lowercase().contains("startlux") => Some(format!(
+            "Decision mode is set to Non-native model (Winnow): that writes a Gemma 4 prompt (`<|turn>system ... <turn|>` followed by one letter per option) and reads the letter probabilities back, but this GGUF's architecture is {arch}. Loading anyway in case it was trained on that prompt; if it was not, its answers will be meaningless — Auto only picks Non-native for a Gemma 4 model named Winnow."
+        )),
+        _ => None,
     }
 }
 
@@ -398,7 +472,11 @@ impl Server<'_> {
                 .map(|c| top.iter().find(|t| t["id"].as_i64() == Some(*c)).and_then(|t| t["prob"].as_f64()))
                 .collect();
             if found.iter().all(Option::is_some) {
-                return Ok(found.into_iter().map(|p| p.filter(|p| *p > 0.0).map_or(-1e4, f64::ln)).collect());
+                let probs: Vec<f64> = found.iter().map(|p| p.unwrap()).collect();
+                if probs.iter().any(|p| !p.is_finite() || *p < 0.0 || *p > 1.0) {
+                    return Err("Runtime returned an invalid probability for an option label.".into());
+                }
+                return Ok(probs.into_iter().map(|p| if p > 0.0 { p.ln() } else { -1e4 }).collect());
             }
         }
         Err("The runtime did not return every option label's probability.".into())
@@ -617,6 +695,15 @@ mod tests {
         assert_eq!(detect(&gemma("anything", true), "x.gguf"), Some(Layout::Native));
         assert_eq!(detect(&gemma("Winnow Mini E4B", false), "model.gguf"), Some(Layout::Winnow));
         assert_eq!(detect(&gemma("", false), "Winnow-E4B-Q8_0.gguf"), Some(Layout::Winnow));
+        // StartLux answers through the same letter readout on a Qwen backbone;
+        // the GGUF's own name carries it even when the file is renamed.
+        let startlux = Info { architecture: "qwen35".into(), name: "StartLux-Decision-v1.1-4B-Instant".into(), ..Info::default() };
+        assert_eq!(detect(&startlux, "model.gguf"), Some(Layout::Winnow));
+        let renamed = Info { architecture: "qwen35".into(), ..Info::default() };
+        assert_eq!(detect(&renamed, "StartLux-Decision-v1.1-4B-Instant-Q8_0.gguf"), Some(Layout::Winnow));
+        // ...but nothing else on a Qwen backbone is assumed to answer it.
+        let qwen = Info { architecture: "qwen35".into(), name: "SomeChat-4B".into(), ..Info::default() };
+        assert_eq!(detect(&qwen, "somechat.gguf"), None);
         assert_eq!(detect(&gemma("Gemma 4 E4B it", false), "gemma.gguf"), None);
         let head = Info { architecture: "gemma4-assistant".into(), block_count: 4, nextn_layers: 4, ..Info::default() };
         assert_eq!(detect(&head, "winnow-mtp.gguf"), None);
@@ -625,5 +712,72 @@ mod tests {
         assert_eq!(resolve("winnow", "/missing.gguf"), Some(Layout::Winnow));
         assert_eq!(resolve("native", "/missing.gguf"), Some(Layout::Native));
         assert_eq!(resolve("auto", "/missing.gguf"), None);
+    }
+
+    #[test]
+    fn auto_defaults_to_non_native_without_a_decision_type() {
+        use crate::gguf::Info;
+        let info = |arch: &str, native: bool| Info { architecture: arch.into(), native_decisions: native, ..Info::default() };
+        assert_eq!(auto_layout(&info("lfm3", true)), Some(Layout::Native));
+        // Any other readable model — chat or decision-trained — prompts.
+        assert_eq!(auto_layout(&info("qwen35", false)), Some(Layout::Winnow));
+        assert_eq!(auto_layout(&info("gemma4", false)), Some(Layout::Winnow));
+        assert_eq!(auto_layout(&info("llama", false)), Some(Layout::Winnow));
+        let head = Info { architecture: "gemma4-assistant".into(), block_count: 4, nextn_layers: 4, ..Info::default() };
+        assert_eq!(auto_layout(&head), None);
+    }
+
+    #[tokio::test]
+    async fn candidate_logprobs_rejects_probabilities_outside_zero_to_one() {
+        use axum::{routing::post, Json, Router};
+        // A stand-in runtime whose top_probs are not probabilities at all.
+        async fn bad_server(bad: f64) -> u16 {
+            let app = Router::new().route("/completion", post(move |Json(body): Json<Value>| async move {
+                let ids: Vec<i64> = body["logit_bias"].as_array().unwrap().iter().map(|v| v[0].as_i64().unwrap()).collect();
+                let probs = [0.5, bad];
+                let top: Vec<Value> = ids.iter().zip(&probs).map(|(id, p)| json!({"id": id, "prob": p})).collect();
+                Json(json!({"completion_probabilities": [{"top_probs": top}]}))
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            port
+        }
+        for bad in [1.5, -0.25] {
+            let port = bad_server(bad).await;
+            let client = reqwest::Client::new();
+            let server = Server { client: &client, port, key: "k" };
+            let error = server.candidate_logprobs(&[1, 2], &[65, 66]).await.unwrap_err();
+            assert!(error.contains("invalid probability"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn preflight_attempts_forced_modes_and_only_refuses_mtp_heads() {
+        use crate::gguf::Info;
+        let info = |arch: &str, native: bool| Info { architecture: arch.into(), native_decisions: native, ..Info::default() };
+        // Forced modes are attempted even when the metadata argues against
+        // them: the runtime build may serve a GGUF without the decision key
+        // this parse expects. They warn instead of refusing.
+        assert!(preflight(Some(&info("qwen35", false))).is_ok());
+        let native_warning = forced_mode_warning("native", Some(&info("qwen35", false))).unwrap();
+        assert!(native_warning.contains("`qwen35.decision.type`"), "{native_warning}");
+        assert!(native_warning.contains("Loading anyway"), "{native_warning}");
+        let winnow_warning = forced_mode_warning("winnow", Some(&info("llama", false))).unwrap();
+        assert!(winnow_warning.contains("`llama`"), "{winnow_warning}");
+        assert!(winnow_warning.contains("Loading anyway"), "{winnow_warning}");
+        assert!(winnow_warning.contains("Gemma 4 prompt"), "{winnow_warning}");
+        // Modes the metadata does not argue against stay silent.
+        assert!(forced_mode_warning("native", Some(&info("gemma4", true))).is_none());
+        assert!(forced_mode_warning("winnow", Some(&info("gemma4", false))).is_none());
+        // StartLux is known to answer through this layout, so no warning.
+        let startlux = crate::gguf::Info { architecture: "qwen35".into(), name: "StartLux-Decision-v1.1-4B-Instant".into(), ..crate::gguf::Info::default() };
+        assert!(forced_mode_warning("winnow", Some(&startlux)).is_none());
+        assert!(forced_mode_warning("auto", Some(&info("llama", false))).is_none());
+        assert!(forced_mode_warning("native", None).is_none());
+        assert!(preflight(None).is_ok());
+        // An MTP head is a draft, never a decision model, in any mode.
+        let head = Info { architecture: "gemma4-assistant".into(), block_count: 4, nextn_layers: 4, ..Info::default() };
+        assert!(preflight(Some(&head)).unwrap_err().contains("MTP head"));
     }
 }

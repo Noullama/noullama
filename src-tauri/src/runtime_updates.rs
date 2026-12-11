@@ -98,10 +98,33 @@ fn write_record(data_dir: &Path, record: &Record) {
     }
 }
 
+/// The last-checked stamp the snapshot shows, cached by the state file's
+/// size and modification time: the snapshot polls every second or so, and
+/// re-reading and re-parsing the file each time just for this one field —
+/// which changes only when a check completes — is wasted work.
+fn checked_at(data_dir: &Path) -> Option<u64> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(PathBuf, u64, Option<SystemTime>, Option<u64>)>> = Mutex::new(None);
+    let path = data_dir.join(STATE_FILE);
+    let stamp = std::fs::metadata(&path).ok().map(|meta| (meta.len(), meta.modified().ok()));
+    if let (Some((len, modified)), Ok(cache)) = (stamp, CACHE.lock()) {
+        if let Some((cached_path, cached_len, cached_modified, checked_at)) = &*cache {
+            if *cached_path == path && *cached_len == len && *cached_modified == modified {
+                return *checked_at;
+            }
+        }
+    }
+    let checked_at = read_record(data_dir).checked_at;
+    if let (Some((len, modified)), Ok(mut cache)) = (stamp, CACHE.lock()) {
+        *cache = Some((path, len, modified, checked_at));
+    }
+    checked_at
+}
+
 /// The update's progress and when the builds were last checked, for the snapshot.
 pub async fn view(state: &AppState) -> Value {
     let progress = state.runtimes.update_progress.lock().await.clone();
-    json!({ "progress": progress, "checked_at": read_record(&state.data_dir).checked_at })
+    json!({ "progress": progress, "checked_at": checked_at(&state.data_dir) })
 }
 
 /// A managed build: its folder under `<data>/runtimes` and what

@@ -134,6 +134,9 @@ pub struct AppState {
     pub instances_added: Arc<tokio::sync::Notify>,
     pub startup_warning: Option<String>,
     pub logs: Arc<Mutex<VecDeque<String>>>,
+    /// Where the runtime activity log is also saved (`<data_dir>/logs/runtime.log`),
+    /// so it can be found and attached to a bug report after the app closes.
+    pub log_path: PathBuf,
     pub token: Arc<Mutex<Option<String>>>,
     // Model downloads, oldest first; several can run at once, one per file.
     pub downloads: Arc<Mutex<Vec<DownloadState>>>,
@@ -640,6 +643,26 @@ pub struct DownloadState {
     pub total_bytes: Option<u64>,
 }
 
+/// Mirrors one activity line into the saved log file. Best-effort: a failed
+/// write loses only the saved copy, never the in-memory log. Past about a
+/// megabyte the file is rewritten from the in-memory lines (the same last
+/// 160 the app shows), so a chatty runtime cannot grow it without bound.
+fn append_log(path: &Path, line: &str, memory: &VecDeque<String>) {
+    use std::io::Write;
+    let oversized = std::fs::metadata(path).map(|m| m.len() > 1_048_576).unwrap_or(false);
+    let result = if oversized {
+        let kept = memory.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        std::fs::write(path, format!("{kept}\n"))
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{line}"))
+    };
+    let _ = result;
+}
+
 impl AppState {
     #[cfg(test)]
     pub fn new(data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
@@ -648,6 +671,9 @@ impl AppState {
 
     pub fn with_config_dir(data_dir: PathBuf, config_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&data_dir)?;
+        // The saved copy of the runtime log; failing to create its folder
+        // must not stop the app starting, it only loses the saved copy.
+        let _ = std::fs::create_dir_all(data_dir.join("logs"));
         let settings_path = data_dir.join("settings.json");
         let (settings, startup_warning) = match std::fs::read(&settings_path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
@@ -680,6 +706,7 @@ impl AppState {
             instances: Default::default(),
             startup_warning,
             logs: Default::default(),
+            log_path: data_dir.join("logs").join("runtime.log"),
             token: Default::default(),
             downloads: Default::default(),
             api_error: Default::default(),
@@ -711,7 +738,8 @@ impl AppState {
         if logs.len() >= 160 {
             logs.pop_front();
         }
-        logs.push_back(line);
+        logs.push_back(line.clone());
+        append_log(&self.log_path, &line, &logs);
     }
     pub fn listening_port(&self) -> u16 {
         let active = self
@@ -977,10 +1005,12 @@ impl AppState {
                     return Err(ContextFull(format!("The state is longer than {} tokens.", crate::decision::STATE_TOKENS)));
                 }
             }
-            return server.decide(readout, &payload).await.map_err(|e| {
+            let result = server.decide(readout, &payload).await.map_err(|e| {
                 let e = redact(e);
                 if crate::decision::is_context_overflow(&e) { ContextFull(e) } else { Other(e) }
-            });
+            })?;
+            validate_result(&payload, &result).map_err(Other)?;
+            return Ok(result);
         }
         payload["model"] = json!(session.alias);
         let response = self
@@ -1021,6 +1051,7 @@ impl AppState {
         if let Some(model) = value.get_mut("model") {
             *model = json!(instance.stem());
         }
+        validate_result(&payload, &value).map_err(Other)?;
         Ok(value)
     }
 }
@@ -1104,6 +1135,135 @@ pub fn validate_request(payload: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Checks a runtime's decision reply against the request it answers, before
+/// anyone downstream (Playground, local API callers, kept-context history)
+/// trusts it. A model or runtime that answers a different shape — missing
+/// or unasked questions, a choice outside the criteria, probabilities that
+/// are not probabilities, a score outside its levels — is a failed request
+/// with a named reason, not a silently wrong answer. Applies to both the
+/// native `/v1/systemone` reply and the decisions Noullama builds itself.
+pub fn validate_result(payload: &Value, result: &Value) -> Result<(), String> {
+    fn unit(value: Option<&Value>, name: &str, field: &str) -> Result<f64, String> {
+        value
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .ok_or_else(|| format!("{name}: runtime returned an invalid {field} (not a number between 0 and 1)."))
+    }
+    // `expected` empty means any keys go (a noul's optional probabilities);
+    // otherwise the distribution must cover exactly those keys.
+    fn distribution(value: Option<&Value>, expected: &[String], name: &str) -> Result<(), String> {
+        let probs = value
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{name}: runtime returned no probabilities."))?;
+        if !expected.is_empty()
+            && (probs.len() != expected.len() || expected.iter().any(|key| !probs.contains_key(key)))
+        {
+            return Err(format!("{name}: runtime probabilities do not match the question's options."));
+        }
+        let mut sum = 0.0;
+        for p in probs.values() {
+            sum += unit(Some(p), name, "probability")?;
+        }
+        if (sum - 1.0).abs() > 0.02 {
+            return Err(format!("{name}: runtime probabilities sum to {sum:.2}, not 1."));
+        }
+        Ok(())
+    }
+
+    let questions = payload["questions"]
+        .as_object()
+        .ok_or("Runtime reply cannot be checked: the request has no questions.")?;
+    let answers = result["answers"]
+        .as_object()
+        .ok_or("Runtime returned no answers object. The model may not be a decision model as loaded.")?;
+    for extra in answers.keys() {
+        if !questions.contains_key(extra) {
+            return Err(format!("Runtime returned an answer for \"{extra}\", which was not asked."));
+        }
+    }
+    for (name, question) in questions {
+        let answer = answers
+            .get(name)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{name}: runtime returned no answer."))?;
+        let kind = question["type"].as_str().unwrap_or_default();
+        if let Some(returned) = answer.get("type").and_then(Value::as_str) {
+            if returned != kind {
+                return Err(format!("{name}: runtime answered a {returned} question, not a {kind} one."));
+            }
+        }
+        if answer.contains_key("confidence") {
+            unit(answer.get("confidence"), name, "confidence")?;
+        }
+        match kind {
+            "noul" => {
+                unit(answer.get("noul"), name, "noul")?;
+                if answer.contains_key("probabilities") {
+                    distribution(answer.get("probabilities"), &[], name)?;
+                }
+            }
+            "choice" => {
+                let keys: Vec<String> = question["criteria"]
+                    .as_object()
+                    .map(|criteria| criteria.keys().cloned().collect())
+                    .unwrap_or_default();
+                let choice = answer.get("choice").and_then(Value::as_str);
+                if !choice.is_some_and(|choice| keys.iter().any(|key| key == choice)) {
+                    return Err(format!("{name}: runtime choice {:?} is not one of the question's options.", answer.get("choice")));
+                }
+                distribution(answer.get("probabilities"), &keys, name)?;
+            }
+            "score" => {
+                let levels = question["criteria"].as_array().map_or(0, Vec::len);
+                let score = answer
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| format!("{name}: runtime returned no score."))?;
+                if !score.is_finite() || score < 0.0 || score > (levels.saturating_sub(1)) as f64 {
+                    return Err(format!("{name}: runtime score {score} is outside its {} levels.", levels));
+                }
+                if answer.contains_key("probabilities") {
+                    let keys: Vec<String> = (0..levels).map(|level| level.to_string()).collect();
+                    distribution(answer.get("probabilities"), &keys, name)?;
+                }
+            }
+            _ => {
+                return Err(format!("{name}: supported question types are choice, score, and noul."));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How a ready runtime's decisions will be read, from the user's mode, the
+/// layout the GGUF settles on (`decision::resolve`) and whether this runtime
+/// build actually advertises decision support. Forced modes are honoured
+/// (Built-in only when advertised, as before). Auto prefers Built-in only
+/// when the build advertises it; otherwise it defaults to the Non-native
+/// prompt rather than failing — that attempt succeeds for the many decision
+/// models trained outside the native format, and readiness is where a
+/// build that serves neither says so.
+fn ready_layout(mode: &str, resolved: Option<crate::decision::Layout>, advertised: bool) -> Result<crate::decision::Layout, String> {
+    use crate::decision::Layout;
+    match mode {
+        "winnow" => Ok(Layout::Winnow),
+        "native" => if advertised {
+            Ok(Layout::Native)
+        } else {
+            Err("Runtime did not advertise built-in decision support. Use a decision GGUF and a compatible llama.cpp build, or set Decision mode to Auto in Loading.".into())
+        },
+        _ => {
+            if advertised {
+                Ok(Layout::Native)
+            } else if resolved.is_some() {
+                Ok(Layout::Winnow)
+            } else {
+                Err("This model has no built-in decision support, and Noullama does not know how to prompt it. If it is a non-native decision model, set Decision mode to Non-native model in Loading.".into())
+            }
+        }
+    }
 }
 
 const SERVER_NAME: &str = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
@@ -1334,7 +1494,7 @@ pub async fn state_snapshot(state: &AppState) -> Result<Value, String> {
     Ok(
         json!({"settings": settings, "running": running, "ready": ready,
         "instances": loaded, "default_model": default.map(|i| i.id.clone()), "routes": routes, "library": library,
-        "logs": logs, "downloads": downloads, "loaded_model": loaded_model,
+        "logs": logs, "log_path": state.log_path, "downloads": downloads, "loaded_model": loaded_model,
         "download_dir": model_directory(&settings, &state.data_dir),
         "api_port": state.listening_port(), "api_error": api_error, "api_notice": api_notice, "load_errors": load_errors, "runtime_download": runtime_download, "cpu_runtime_download": cpu_runtime_download, "runtime_update": runtime_update, "startup_warning": state.startup_warning, "quit_confirmation":state.app.quit_confirmation.load(std::sync::atomic::Ordering::SeqCst), "data_dir": state.data_dir, "hardware": hardware,
         "model_missing": !settings.model_path.is_empty() && !Path::new(&settings.model_path).is_file()}),
@@ -1764,6 +1924,14 @@ async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Opti
     // models.yml (or the general setting), so its card, the reload
     // comparison and the layout resolve all read the effective mode.
     settings.decision_mode = crate::library::decision_mode_for(state, &settings.model_path, &settings.decision_mode).await;
+    // Only a file that is definitionally not a model is refused here. A
+    // forced mode the GGUF's metadata argues against is attempted anyway
+    // (the runtime build may still serve it) and logged as a warning.
+    let info = crate::gguf::info(&settings.model_path);
+    crate::decision::preflight(info.as_ref())?;
+    if let Some(warning) = crate::decision::forced_mode_warning(&settings.decision_mode, info.as_ref()) {
+        state.log(warning).await;
+    }
     let session = RuntimeSession::new(&state.data_dir, port)?;
     let instance = Arc::new(new_instance(settings, slot, label, session, device, all_gpus));
     state.load_errors.lock().await.retain(|e| !(e.path == instance.path() && e.slot == instance.slot));
@@ -2141,18 +2309,16 @@ async fn prepare_and_poll(state: &AppState, instance: &Arc<Instance>, checked_de
                                 .is_some_and(|a| a.iter().any(|x| x == "decisions"))
                     })
                 });
-                let layout = match crate::decision::resolve(&settings.decision_mode, &settings.model_path) {
-                    // Winnow (forced, or detected from a file with no decision key) wins;
-                    // otherwise the runtime's native support does.
-                    Some(crate::decision::Layout::Winnow) => crate::decision::Layout::Winnow,
-                    _ if native => crate::decision::Layout::Native,
-                    Some(crate::decision::Layout::Native) => {
-                        return Err("Runtime did not advertise built-in decision support. Use a decision GGUF and a compatible llama.cpp build, or set Decision mode to Auto in Loading.".into());
-                    }
-                    None => {
-                        return Err("This model has no built-in decision support, and Noullama does not know how to prompt it. If it is a non-native decision model, set Decision mode to Non-native model in Loading.".into());
-                    }
-                };
+                let resolved = crate::decision::resolve(&settings.decision_mode, &settings.model_path);
+                let layout = ready_layout(&settings.decision_mode, resolved, native)?;
+                if settings.decision_mode != "winnow"
+                    && layout == crate::decision::Layout::Winnow
+                    && resolved == Some(crate::decision::Layout::Native)
+                {
+                    // Auto: the GGUF declares built-in support this build does
+                    // not serve, so Auto falls back to prompting it.
+                    state.log(format!("{prefix}This build does not advertise built-in decision support for a GGUF that declares it, so Auto is reading it through the Non-native layout instead of failing.")).await;
+                }
                 if layout == crate::decision::Layout::Winnow && session.readout.get().is_none() {
                     let server = crate::decision::Server { client: &state.local_client, port: session.port, key: &session.key };
                     let profile = crate::decision::profile(&settings.model_path);
@@ -2777,6 +2943,110 @@ mod tests {
                 .contains("data URLs"));
         }
         assert!(!has_images(&json!({"state": "x", "images": []})));
+    }
+
+    #[test]
+    fn runtime_replies_must_match_the_questions_they_answer() {
+        let request = json!({
+            "state": "charged twice",
+            "questions": {
+                "route": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": "Payments", "technical": "Bugs"}},
+                "refund": {"type": "noul", "instructions": "Refund?"},
+                "urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["low", "high", "critical"]}
+            }
+        });
+        let good = json!({"answers": {
+            "route": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9, "technical": 0.1}, "confidence": 0.8},
+            "refund": {"type": "noul", "noul": 0.9},
+            "urgency": {"type": "score", "score": 1.5, "probabilities": {"0": 0.2, "1": 0.3, "2": 0.5}}
+        }});
+        assert!(validate_result(&request, &good).is_ok());
+        // Probabilities rounded by the runtime may sum to 0.99; that is fine.
+        let mut rounded = good.clone();
+        rounded["answers"]["route"]["probabilities"] = json!({"billing": 0.89, "technical": 0.1});
+        assert!(validate_result(&request, &rounded).is_ok());
+
+        let rejects = |mutated: Value, needle: &str| {
+            assert!(
+                validate_result(&request, &mutated).unwrap_err().contains(needle),
+                "{needle} in {:?}",
+                validate_result(&request, &mutated)
+            );
+        };
+        let mut missing = good.clone();
+        missing["answers"].as_object_mut().unwrap().remove("refund");
+        rejects(missing, "refund: runtime returned no answer");
+        let mut extra = good.clone();
+        extra["answers"]["other"] = json!({"noul": 0.5});
+        rejects(extra, "not asked");
+        let mut wrong_choice = good.clone();
+        wrong_choice["answers"]["route"]["choice"] = json!("sales");
+        rejects(wrong_choice, "not one of");
+        let mut bad_prob = good.clone();
+        bad_prob["answers"]["route"]["probabilities"]["billing"] = json!(1.2);
+        rejects(bad_prob, "invalid probability");
+        let mut bad_sum = good.clone();
+        bad_sum["answers"]["route"]["probabilities"] = json!({"billing": 0.5, "technical": 0.1});
+        rejects(bad_sum, "sum to");
+        let mut wrong_keys = good.clone();
+        wrong_keys["answers"]["urgency"]["probabilities"] = json!({"low": 0.5, "high": 0.5});
+        rejects(wrong_keys, "do not match");
+        let mut bad_noul = good.clone();
+        bad_noul["answers"]["refund"]["noul"] = json!(1.5);
+        rejects(bad_noul, "invalid noul");
+        let mut bad_score = good.clone();
+        bad_score["answers"]["urgency"]["score"] = json!(3.0);
+        rejects(bad_score, "outside its 3 levels");
+        let mut bad_confidence = good.clone();
+        bad_confidence["answers"]["route"]["confidence"] = json!(2.0);
+        rejects(bad_confidence, "invalid confidence");
+        let mut wrong_type = good.clone();
+        wrong_type["answers"]["route"]["type"] = json!("noul");
+        rejects(wrong_type, "not a choice one");
+        rejects(json!({}), "no answers object");
+        rejects(json!({"answers": []}), "no answers object");
+    }
+
+    #[tokio::test]
+    async fn activity_logs_are_saved_and_capped_on_disk() {
+        let base = std::env::temp_dir().join(format!("noullama-saved-log-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(base.clone()).unwrap();
+        assert_eq!(state.log_path, base.join("logs").join("runtime.log"));
+        state.log("first line".into()).await;
+        state.log("second line".into()).await;
+        assert_eq!(std::fs::read_to_string(&state.log_path).unwrap(), "first line\nsecond line\n");
+        // Past the cap the file is rewritten from the in-memory lines.
+        std::fs::write(&state.log_path, "x".repeat(1_100_000)).unwrap();
+        state.log("after the cap".into()).await;
+        let saved = std::fs::read_to_string(&state.log_path).unwrap();
+        assert!(saved.contains("after the cap"), "{saved}");
+        assert!(saved.len() < 10_000, "saved log regrew to {}", saved.len());
+        let snapshot = state_snapshot(&state).await.unwrap();
+        assert_eq!(snapshot["log_path"], json!(state.log_path.to_string_lossy()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ready_layout_defaults_auto_to_non_native_without_advertised_support() {
+        use crate::decision::Layout;
+        // Auto in a build that advertises decisions: Built-in, whether the
+        // GGUF settles on Native or Non-native (or cannot be read at all).
+        for resolved in [Some(Layout::Native), Some(Layout::Winnow), None] {
+            assert_eq!(ready_layout("auto", resolved, true).unwrap(), Layout::Native, "{resolved:?}");
+        }
+        // Auto without advertised support defaults to Non-native prompting
+        // for any readable GGUF, instead of failing.
+        assert_eq!(ready_layout("auto", Some(Layout::Winnow), false).unwrap(), Layout::Winnow);
+        // Even a GGUF declaring a decision type prompts rather than fails
+        // when this build cannot serve it built-in.
+        assert_eq!(ready_layout("auto", Some(Layout::Native), false).unwrap(), Layout::Winnow);
+        // Only an unreadable GGUF (nothing resolved) still fails in Auto.
+        assert!(ready_layout("auto", None, false).unwrap_err().contains("Non-native model in Loading"));
+        // Forced modes are honoured exactly as before.
+        assert_eq!(ready_layout("winnow", Some(Layout::Winnow), true).unwrap(), Layout::Winnow);
+        assert_eq!(ready_layout("winnow", Some(Layout::Winnow), false).unwrap(), Layout::Winnow);
+        assert_eq!(ready_layout("native", Some(Layout::Native), true).unwrap(), Layout::Native);
+        assert!(ready_layout("native", Some(Layout::Native), false).unwrap_err().contains("did not advertise"));
     }
 
     #[test]

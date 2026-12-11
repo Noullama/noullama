@@ -2,12 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 
-type Banner = { text: string; error: boolean };
+type Banner = { text: string; error: boolean; logs?: boolean };
 
 // The app's notification: floats over the page instead of pushing it down,
 // slides in, and fades out when dismissed. Errors stay until dismissed;
 // other messages leave on their own after a few seconds.
-export function Toast({ banner, onDismiss }: { banner: Banner | null; onDismiss: () => void }) {
+export function Toast({ banner, onDismiss, onViewLogs }: { banner: Banner | null; onDismiss: () => void; onViewLogs?: () => void }) {
   const [shown, setShown] = useState<Banner | null>(banner);
   const [leaving, setLeaving] = useState(false);
   const dismiss = useRef(onDismiss);
@@ -28,6 +28,7 @@ export function Toast({ banner, onDismiss }: { banner: Banner | null; onDismiss:
   return <div className="toast-region">
     <div key={shown.text} className={`notice toast ${shown.error ? 'error' : ''} ${leaving ? 'leaving' : ''}`} role={shown.error ? 'alert' : 'status'}>
       <span className="notice-text">{shown.error && <AlertCircle size={16}/>}<span>{shown.text}</span></span>
+      {shown.logs && onViewLogs && <button className="ghost" onClick={onViewLogs}>View logs</button>}
       <button className="icon-button small" aria-label="Dismiss notification" onClick={() => dismiss.current()}><X size={16}/></button>
     </div>
   </div>;

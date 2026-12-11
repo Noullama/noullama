@@ -92,7 +92,7 @@ type Settings = { runtime_path: string; model_path: string; mmproj_path: string;
 // One loaded model, with the settings it was loaded with.
 type Instance = { verifying: Verifying | null; id: string; name: string; label: string; slot: number; suffix: string; default_suffix: string; api_names: string[]; instance_aliases: string[]; path: string; device: string; runtime_path: string; projector: boolean; mmproj_path: string; mtp: boolean; mtp_path: string; layout: string | null; ready: boolean; context_size: number; gpu_layers: number; required_bytes: number | null; min_required_bytes: number | null; context: { entries: number; last_flushed: number }; keep_context: boolean; settings: Settings };
 type LoadError = { id: string; path: string; slot: number; name: string; message: string };
-type Snapshot = { settings: Settings; running: boolean; ready: boolean; instances: Instance[]; default_model: string | null; routes: ApiRoute[]; library: LibraryState; api_port: number; api_error: string | null; api_notice: string | null; load_errors: LoadError[]; runtime_download: RuntimeDownload; cpu_runtime_download: RuntimeDownload; runtime_update: { progress: RuntimeDownload; checked_at: number | null }; quit_confirmation: boolean; startup_warning: string | null; logs: string[]; downloads: DownloadState[]; data_dir: string; download_dir: string; loaded_model: { path: string; device: string; runtime_path: string; projector: boolean; mtp: boolean; layout: string | null } | null; hardware: Hardware | null; model_missing: boolean };
+type Snapshot = { settings: Settings; running: boolean; ready: boolean; instances: Instance[]; default_model: string | null; routes: ApiRoute[]; library: LibraryState; api_port: number; api_error: string | null; api_notice: string | null; load_errors: LoadError[]; runtime_download: RuntimeDownload; cpu_runtime_download: RuntimeDownload; runtime_update: { progress: RuntimeDownload; checked_at: number | null }; quit_confirmation: boolean; startup_warning: string | null; logs: string[]; log_path: string; downloads: DownloadState[]; data_dir: string; download_dir: string; loaded_model: { path: string; device: string; runtime_path: string; projector: boolean; mtp: boolean; layout: string | null } | null; hardware: Hardware | null; model_missing: boolean };
 type Hardware = { ram_bytes: number; vram_bytes: number | null; gpu: string | null; cpu_cores: number };
 type Fit = { level: number; label: string; detail: string; model_bytes: number; min_required_bytes: number; required_bytes: number };
 type SavedPreset = { id: string; name: string; questions: unknown; state: string; state_mode: 'text' | 'json' };
@@ -265,7 +265,7 @@ function App() {
   const showBusy = (name: string) => visibleActions.has(name);
   const isBusy = (...names: string[]) => names.some(name => pendingActions.has(name));
   const modelPending = isBusy('start', 'save', 'save-load') || [...pendingActions].some(name => name.startsWith('eject:'));
-  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; error: boolean; logs?: boolean } | null>(null);
   const [showLogs, setShowLogs] = useState(false);
   const [query, setQuery] = useState('');
   const [searched, setSearched] = useState('');
@@ -371,6 +371,13 @@ function App() {
     invoke<SavedPreset[]>('list_presets').then(setSavedPresets).catch(e => setNotice({ text: errorText(e), error: true }));
     refresh().catch(e => setNotice({ text: errorText(e), error: true }));
   }, []);
+  // Fade the startup splash on the first snapshot; if none arrives (slow
+  // backend, web preview), fade anyway so it never outstays the app.
+  useEffect(() => { if (snapshot) dismissSplash(); }, [snapshot]);
+  useEffect(() => {
+    const timer = window.setTimeout(dismissSplash, 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
   // Hidden in the tray, nothing on screen needs the poll; the backend watches
   // loaded runtimes on its own. Coming back shows current state at once.
   useEffect(() => {
@@ -450,7 +457,7 @@ function App() {
   }
   useEffect(() => {
     if (!desktop) return;
-    const current = { models: tab === 'models', folder: snapshot?.settings.download_dir, finished: finishedDownloads };
+    const current = { models: tab === 'models' || tab === 'hub', folder: snapshot?.settings.download_dir, finished: finishedDownloads };
     if (shouldScanModels(lastScan.current, current)) scanModels();
     lastScan.current = current;
   }, [tab, snapshot?.settings.download_dir, finishedDownloads]);
@@ -517,7 +524,8 @@ function App() {
     setPendingActions(actionOwners.current.snapshot());
     const timer = window.setTimeout(() => setVisibleActions(current => new Set(current).add(name)), busyDelay);
     try { await task(); await refresh(); }
-    catch (e) { setNotice({ text: errorText(e), error: true }); }
+    // A failed load says exactly why; the toast also offers the runtime logs.
+    catch (e) { setNotice({ text: errorText(e), error: true, logs: name === 'start' }); }
     finally {
       window.clearTimeout(timer);
       actionOwners.current.end(name);
@@ -1030,6 +1038,28 @@ function App() {
   const repoLike = /^[\w.-]+\/[\w.-]+$/.test(query.trim()) && !models.some(m => m.id === query.trim());
   const downloads = snapshot?.downloads ?? [];
   const downloadFor = (repo: string, file: string) => downloads.find(d => d.id === `${repo}/${file}`);
+  // Whether this exact repo file is already saved: finished this session, or
+  // in the Library (its model entry, a projector/MTP companion attached to an
+  // entry, or the scanned download folder — Hub downloads land in
+  // `<downloadDir>/<owner>--<repo>/<file>`, a layout the backend already
+  // uses to link a file back to its repository).
+  // The local path of a repo file already on disk, if known: this session's
+  // finished download, the scanned download folder, then Library provenance
+  // (which remembers a download even if the folder moved since).
+  const downloadedPath = (repo: string, fileName: string): string | undefined => {
+    const done = downloadFor(repo, fileName);
+    if (done?.path && !done.error && !done.cancelled) return done.path;
+    const suffix = `/${repo.replace('/', '--')}/${fileName}`;
+    const inRepoFolder = (path: string | undefined) => !!path && path.replace(/\\/g, '/').endsWith(suffix);
+    const scanned = localModels.find(file => inRepoFolder(file.path));
+    if (scanned) return scanned.path;
+    for (const entry of libraryEntries) {
+      if (hubRepos[entry.path] === repo && entry.path.replace(/\\/g, '/').endsWith(`/${fileName}`)) return entry.path;
+      if (inRepoFolder(entry.mmproj)) return entry.mmproj;
+      if (inRepoFolder(entry.mtp)) return entry.mtp;
+    }
+    return undefined;
+  };
   const anyDownloadActive = downloads.some(d => d.active);
   // Downloads shown in the floating list: running or finished, not dismissed,
   // and not already on screen in the repository being viewed.
@@ -1045,7 +1075,7 @@ function App() {
     return () => observer.disconnect();
   }, [showDownloadToast]);
 
-  return <div className={`app-shell ${showDownloadToast ? 'has-toast' : ''}`} style={{ '--toast-h': `${toastHeight}px` } as React.CSSProperties}>
+  return <div className={`app-shell ${showDownloadToast ? 'has-toast' : ''} ${showLogs ? 'logs-open' : ''}`} style={{ '--toast-h': `${toastHeight}px` } as React.CSSProperties}>
     <aside className="sidebar">
       <div className="brand"><img className="brand-logo" src={logoUrl} width={28} height={28} alt=""/><span>noullama</span><span className="brand-tag">Beta</span></div>
       <SidebarTabs tab={selectedTab} onSelect={setTab}/>
@@ -1087,7 +1117,7 @@ function App() {
           <div><h1>{pageTitle}</h1><p>{pageSubtitle}</p></div>
           {hardware && <div className="stat-chips" aria-label="This machine">{hardware.vram_bytes ? <span className="stat-chip" title={hardware.gpu ?? 'Graphics memory'}><Gauge size={14}/><strong>{gb(hardware.vram_bytes)}</strong>VRAM</span> : <span className="stat-chip"><Gauge size={14}/>No GPU memory</span>}{hardware.ram_bytes > 0 && <span className="stat-chip"><MemoryStick size={14}/><strong>{gb(hardware.ram_bytes)}</strong>RAM</span>}{hardware.cpu_cores > 0 && <span className="stat-chip"><Microchip size={14}/><strong>{hardware.cpu_cores}</strong>CPU threads</span>}</div>}
         </header>
-        <Toast banner={banner} onDismiss={() => { setNotice(null); setDismissedStartup(true); setDismissedApiNotice(true); setDismissedApi(snapshot?.api_error ?? null); setPreviewDismissed(true); }}/>
+        <Toast banner={banner} onDismiss={() => { setNotice(null); setDismissedStartup(true); setDismissedApiNotice(true); setDismissedApi(snapshot?.api_error ?? null); setPreviewDismissed(true); }} onViewLogs={() => { setShowLogs(true); setNotice(null); }}/>
 
         {tab === 'playground' && <div className="playground">
           <div className="playground-main">
@@ -1137,8 +1167,8 @@ function App() {
               {!inspection ? <div className="hub-empty">{inspecting ? <><RefreshCw className="spin" size={20}/><p>Reading repository…</p></> : <><Network size={22}/><p>Pick a repository to see its GGUF files.</p></>}</div> : <>
                 <div className="detail-head"><AuthorLogo author={inspection.repo.split('/')[0]} size={56}/><div><h2>{inspection.repo.split('/').slice(1).join('/')}</h2><p>{inspection.repo.split('/')[0]}</p></div><CopyButton className="detail-copy" value={inspection.repo} label="Copy repository id" size={15} onError={copyError}/></div>
                 <div className="detail-chips"><span className="chip">GGUF</span><span className="chip">{inspection.files.length} {inspection.files.length === 1 ? 'file' : 'files'}</span>{inspection.decision === 'native' && <span className="chip success" title="Built-in decision support: llama.cpp answers decisions itself.">Native</span>}{inspection.decision === 'non-native' && <span className="chip" title="No built-in decision support: Noullama prompts the model.">Non-native</span>}{inspection.sha && <span className="chip chip-copy" title={inspection.sha}>Revision <code>{inspection.sha.slice(0, 10)}</code><CopyButton value={inspection.sha} label="Copy full revision" size={12} onError={copyError}/></span>}</div>
-                {inspection.decision === 'unknown' && <p className="hint">This repo has no decision_type in its Hub metadata.</p>}
-                <div className="files" id="hub-files">{inspection.files.length === 0 ? <p className="hint">No GGUF files in this repository. Open a GGUF conversion of this model.</p> : inspection.files.map(file => { const fileDownload = downloadFor(inspection.repo, file.name); const isPreparing = preparing.includes(`${inspection.repo}/${file.name}`); return <div className="file-entry" key={file.name}><div className="file-row"><FileJson size={17}/><div><span className="identity-line"><strong>{file.name}</strong><CopyButton value={file.name} label={`Copy file name ${file.name}`} size={12} onError={copyError}/></span><small>{file.projector ? 'Multimodal projector' : file.mtp_head ? 'MTP head' : 'Model weights'}{file.size ? ` / ${(file.size / 1e9).toFixed(2)} GB` : ''}</small></div>{!file.projector && !file.mtp_head && <FileFit fit={file.fit}/>}<button className="secondary compact" {...busyButton(isPreparing, !!fileDownload?.active)} onClick={() => startDownload(inspection.repo, file.name)}><ArrowDownToLine size={14}/>Download</button></div>{fileDownload ? <DownloadPanel download={fileDownload} busy={isBusy('cancel')} onCancel={() => cancelDownload(fileDownload.id)} onReveal={() => revealFile(fileDownload.path!)} onSelect={() => { if (file.projector) edit('mmproj_path', fileDownload.path!); else if (file.mtp_head) { edit('mtp_path', fileDownload.path!); edit('mtp', true); } else selectModel(fileDownload.path!); setTab('loading'); }}/> : isPreparing ? <div className="download-preparing" role="status"><RefreshCw className="spin" size={14}/>Preparing download…</div> : null}</div>; })}</div>
+                {inspection.decision === 'unknown' && <p className="hint">This repo advertises a decision model, but its Hub metadata has no decision_type, so Noullama does not know how it will be read yet — it may need its own runtime or a sidecar head. Check the repo card before downloading.</p>}
+                <div className="files" id="hub-files">{inspection.files.length === 0 ? <p className="hint">No GGUF files in this repository. Open a GGUF conversion of this model.</p> : inspection.files.map(file => { const fileDownload = downloadFor(inspection.repo, file.name); const isPreparing = preparing.includes(`${inspection.repo}/${file.name}`); const savedPath = downloadedPath(inspection.repo, file.name); const saved = savedPath !== undefined; return <div className="file-entry" key={file.name}><div className="file-row"><FileJson size={17}/><div><span className="identity-line"><strong>{file.name}</strong><CopyButton value={file.name} label={`Copy file name ${file.name}`} size={12} onError={copyError}/></span><small>{file.projector ? 'Multimodal projector' : file.mtp_head ? 'MTP head' : 'Model weights'}{file.size ? ` / ${(file.size / 1e9).toFixed(2)} GB` : ''}</small></div>{!file.projector && !file.mtp_head && <FileFit fit={file.fit}/>}{saved && !file.projector && !file.mtp_head ? <button className="secondary compact" title={`Load ${file.name} in Loading`} onClick={() => { selectModel(savedPath!); setTab('loading'); }}><Play size={14}/>Load</button> : <button className="secondary compact" {...busyButton(isPreparing, saved || !!fileDownload?.active)} title={saved ? `${file.name} is already in your library` : undefined} onClick={() => startDownload(inspection.repo, file.name)}>{saved ? <><Check size={14}/>Downloaded</> : <><ArrowDownToLine size={14}/>Download</>}</button>}</div>{fileDownload ? <DownloadPanel download={fileDownload} busy={isBusy('cancel')} onCancel={() => cancelDownload(fileDownload.id)} onReveal={() => revealFile(fileDownload.path!)} onSelect={() => { if (file.projector) edit('mmproj_path', fileDownload.path!); else if (file.mtp_head) { edit('mtp_path', fileDownload.path!); edit('mtp', true); } else selectModel(fileDownload.path!); setTab('loading'); }}/> : isPreparing ? <div className="download-preparing" role="status"><RefreshCw className="spin" size={14}/>Preparing download…</div> : null}</div>; })}</div>
               </>}
             </section>
           </div>
@@ -1339,7 +1369,7 @@ function App() {
     <DeletePresetDialog name={presetToDelete?.name ?? null} pending={isBusy('preset')} onCancel={() => setPresetToDelete(null)} onConfirm={() => { if (presetToDelete) void trashPreset(presetToDelete.id); }}/>
     <DiscardPresetDialog open={pendingPreset !== null} pending={isBusy('preset')} onCancel={() => setPendingPreset(null)} onConfirm={() => { const id = pendingPreset; setPendingPreset(null); if (id) selectPreset(id); }}/>
     <QuitDialog open={quitPrompt} pending={isBusy('quit') || isBusy('cancel-quit')} loaded={snapshot ? snapshot.instances.length : null} onCancel={() => { setQuitPrompt(false); void action('cancel-quit', async () => { await invoke('cancel_quit'); }); }} onConfirm={() => { void action('quit', async () => { await invoke('quit_app'); }); }}/>
-    <Reveal open={showLogs} className="log-reveal">{showLogs && <div className="log-drawer"><div className="panel-heading"><span><Terminal size={16}/> Runtime activity</span><button className="icon-button" aria-label="Close runtime logs" onClick={() => setShowLogs(false)}><X size={17}/></button></div><pre>{snapshot?.logs.join('\n') || 'No runtime activity yet.'}</pre></div>}</Reveal>
+    <Reveal open={showLogs} className="log-reveal">{showLogs && <div className="log-drawer"><div className="panel-heading"><span><Terminal size={16}/> Runtime activity</span><button className="icon-button" aria-label="Close runtime logs" onClick={() => setShowLogs(false)}><X size={17}/></button></div>{snapshot?.log_path && <div className="log-path"><span>Saved log: <code>{snapshot.log_path}</code></span><CopyButton value={snapshot.log_path} label="Copy saved log path" size={14} onError={copyError}/><button className="icon-button" aria-label="Show saved log in folder" title="Show saved log in folder" onClick={() => revealFile(snapshot.log_path)}><FolderOpen size={15}/></button></div>}<pre>{snapshot?.logs.join('\n') || 'No runtime activity yet.'}</pre></div>}</Reveal>
   </div>;
 }
 
@@ -1351,5 +1381,21 @@ window.addEventListener('keydown', event => {
 window.addEventListener('pointerdown', () => {
   document.documentElement.classList.remove('keyboard-nav');
 }, { capture: true });
+
+// The splash in index.html covers the WebKit/JS startup delay. It stays at
+// least this long (from module load) so the fade reads as a deliberate
+// entrance, then fades once the first snapshot lands — or after the fallback
+// in App, if no snapshot ever does.
+const splashStartedAt = performance.now();
+function dismissSplash() {
+  const splash = document.getElementById('splash');
+  if (!splash || splash.dataset.done) return;
+  splash.dataset.done = '1';
+  const wait = Math.max(0, 900 - (performance.now() - splashStartedAt));
+  window.setTimeout(() => {
+    splash.classList.add('hide');
+    window.setTimeout(() => splash.remove(), 500);
+  }, wait);
+}
 
 createRoot(document.getElementById('root')!).render(<IconContext.Provider value={{ weight: 'duotone', 'aria-hidden': true }}><App/></IconContext.Provider>);

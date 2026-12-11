@@ -1,8 +1,8 @@
 use crate::runtime::{model_directory, AppState, DownloadState, Settings};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
-    path::{Component, Path},
+    collections::{HashMap, VecDeque},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -166,22 +166,78 @@ async fn track_hf_progress(
     tail
 }
 
+/// Whether a piece of Hub text names the word "decision" as its own word, as
+/// in the tag `typed-decision` or the repo name `LingDT-Decision-Fast-1.0`.
+/// A bare substring is not enough: `indecisive` is a chat model, not a
+/// decision one. CamelCase words count too (`DecisionModel`, `LingDTDecision`),
+/// as do the plural and a leading concatenated form (`decisionmodel`).
+fn names_decision(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            let lower = word.to_lowercase();
+            lower == "decision"
+                || lower == "decisions"
+                || lower.starts_with("decision")
+                || camel_words(word)
+                    .iter()
+                    .any(|part| part.eq_ignore_ascii_case("decision") || part.eq_ignore_ascii_case("decisions"))
+        })
+}
+
+/// Splits one alphanumeric segment at CamelCase boundaries: a lowercase or
+/// digit followed by an uppercase, or the last uppercase of an acronym
+/// followed by a lowercase (`DTDecision` → `DT`, `Decision`).
+fn camel_words(word: &str) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let (prev, cur) = (chars[i - 1], chars[i]);
+        let boundary = (prev.is_lowercase() || prev.is_ascii_digit()) && cur.is_uppercase()
+            || prev.is_uppercase()
+                && cur.is_uppercase()
+                && chars.get(i + 1).is_some_and(|next| next.is_lowercase());
+        if boundary {
+            words.push(chars[start..i].iter().collect());
+            start = i;
+        }
+    }
+    words.push(chars[start..].iter().collect());
+    words
+}
+
 pub fn decision_metadata(model: &Value) -> bool {
+    // A GGUF block with a decision_type is a native decision model (the same
+    // signal decision_kind reads) even when the repo carries no decision tag.
+    if model["gguf"]["decision_type"]
+        .as_str()
+        .is_some_and(|kind| !kind.trim().is_empty())
+    {
+        return true;
+    }
     let tags = model["tags"].as_array();
     tags.is_some_and(|tags| {
         tags.iter().filter_map(Value::as_str).any(|tag| {
-            matches!(
-                tag,
-                "decision" | "decision-model" | "decision-models" | "system-one" | "systemone"
-            )
+            names_decision(tag)
+                || matches!(
+                    tag.to_lowercase().as_str(),
+                    "system-one" | "systemone" | "winnow"
+                )
         })
-    }) || model["config"]["architectures"]
-        .as_array()
-        .is_some_and(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .any(|a| a.to_lowercase().contains("decision") || a.starts_with("D1"))
-        })
+    }) || model["id"]
+        .as_str()
+        .is_some_and(|id| names_decision(id.rsplit('/').next().unwrap_or(id)))
+        || model["config"]["architectures"]
+            .as_array()
+            .is_some_and(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| a.to_lowercase().contains("decision") || a.starts_with("D1"))
+            })
+        // The Winnow signals decision_kind reads (tag, or a GGUF sibling
+        // named for it) also advertise a decision model the Hub can offer.
+        || decision_kind(model) != "unknown"
 }
 
 /// How a repository's decision models are read, from the GGUF metadata Hugging
@@ -196,16 +252,22 @@ fn decision_kind(model: &Value) -> &'static str {
     {
         return "native";
     }
+    // Winnow by tag or file name; StartLux by file name (its repos carry no
+    // startlux tag, but its GGUFs are named for it — and it reads through
+    // this layout in Auto, like Winnow).
     let winnow = model["tags"].as_array().is_some_and(|tags| {
         tags.iter()
             .filter_map(Value::as_str)
-            .any(|tag| tag.eq_ignore_ascii_case("winnow"))
+            .any(|tag| tag.eq_ignore_ascii_case("winnow") || tag.eq_ignore_ascii_case("startlux"))
     }) || model["siblings"].as_array().is_some_and(|files| {
         files
             .iter()
             .filter_map(|file| file["rfilename"].as_str())
             .filter(|name| name.ends_with(".gguf"))
-            .any(|name| name.to_lowercase().contains("winnow"))
+            .any(|name| {
+                let name = name.to_lowercase();
+                name.contains("winnow") || name.contains("startlux")
+            })
     });
     if winnow {
         "non-native"
@@ -291,7 +353,7 @@ async fn metadata(state: &AppState, repo: &str) -> Result<Value, String> {
     )
     .await?;
     if !decision_metadata(&model) {
-        return Err("This repository does not advertise a native decision model in its Hub tags or architecture. General chat models are excluded. Try its decision-tagged GGUF repo.".into());
+        return Err("This repository does not advertise a decision model in its Hub tags, name or architecture. General chat models are excluded. Try its decision-tagged GGUF repo.".into());
     }
     Ok(model)
 }
@@ -340,6 +402,29 @@ async fn list_local_models(state: &AppState) -> Result<Value, String> {
     Ok(scan)
 }
 
+/// The standalone MTP heads in `dir`, computed once per scan and handed back
+/// from the cache afterwards — the same listing `gguf::model_mtp` makes for
+/// one model, shared by every model in the folder.
+fn sibling_heads(dir: &Path, cache: &mut HashMap<PathBuf, Vec<crate::gguf::Info>>) -> Vec<crate::gguf::Info> {
+    if let Some(heads) = cache.get(dir) {
+        return heads.clone();
+    }
+    let heads: Vec<crate::gguf::Info> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| e.path())
+                .filter(|p| p.to_string_lossy().to_lowercase().ends_with(".gguf"))
+                .filter_map(|p| crate::gguf::info(&p.to_string_lossy()))
+                .filter(|info| info.is_mtp_head())
+                .collect()
+        })
+        .unwrap_or_default();
+    cache.insert(dir.to_path_buf(), heads.clone());
+    heads
+}
+
 fn scan_local_models(
     roots: Vec<(std::path::PathBuf, bool)>,
     max_entries: usize,
@@ -347,6 +432,10 @@ fn scan_local_models(
 ) -> Value {
     let started = std::time::Instant::now();
     let mut files = Vec::new();
+    // MTP heads by folder, read once per folder per scan. Asking `gguf::model_mtp`
+    // per file instead would re-list the folder (and re-stat every sibling's
+    // header) for every model in it — O(files²) in a single folder.
+    let mut heads_by_dir: HashMap<PathBuf, Vec<crate::gguf::Info>> = HashMap::new();
     let mut warnings = Vec::new();
     let mut incomplete = false;
     let mut count = 0;
@@ -419,11 +508,20 @@ fn scan_local_models(
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let text = path.to_string_lossy();
                     let projector = name.to_lowercase().contains("mmproj");
-                    let mtp_head = !projector && crate::gguf::is_mtp_head(&text);
-                    let mtp = !projector && !mtp_head && {
-                        let found = crate::gguf::model_mtp(&text);
-                        found.built_in || found.head.is_some()
-                    };
+                    let info = crate::gguf::info(&text);
+                    let mtp_head = !projector && info.as_ref().is_some_and(|i| i.is_mtp_head());
+                    // Same answer `gguf::model_mtp` gives, from this scan's
+                    // per-folder head list: built-in MTP layers, or a fitting
+                    // head beside the model. (A head is never its own model
+                    // here, so the self-exclusion there cannot differ.)
+                    let mtp = !projector && !mtp_head && info.as_ref().is_some_and(|model| {
+                        model.has_built_in_mtp()
+                            || path.parent().is_some_and(|dir| {
+                                sibling_heads(dir, &mut heads_by_dir)
+                                    .iter()
+                                    .any(|head| head.head_fits(model))
+                            })
+                    });
                     // How decisions would be read from it, before it is loaded.
                     let decision = (!projector && !mtp_head)
                         .then(|| crate::decision::resolve("auto", &text))
@@ -1392,6 +1490,58 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    /// A minimal GGUF header: architecture plus numeric metadata.
+    fn scan_gguf(arch: &str, numbers: &[(&str, u32)]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u64).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend((1 + numbers.len() as u64).to_le_bytes());
+        string(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, arch);
+        for (name, value) in numbers {
+            string(&mut out, &format!("{arch}.{name}"));
+            out.extend(4u32.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn scan_flags_built_in_layers_and_a_fitting_sibling_head() {
+        let base = std::env::temp_dir().join(format!("noullama-scan-mtp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let write = |name: &str, data: Vec<u8>| std::fs::write(base.join(name), data).unwrap();
+        // Built-in MTP layers: flagged on its own metadata.
+        write("built-in.gguf", scan_gguf("qwen35", &[("block_count", 41), ("nextn_predict_layers", 1)]));
+        // A plain model beside a fitting head: flagged through the head.
+        write("plain.gguf", scan_gguf("gemma4", &[("block_count", 42), ("embedding_length", 2560)]));
+        write("winnow-mtp.gguf", scan_gguf("gemma4-assistant", &[("block_count", 4), ("nextn_predict_layers", 4), ("embedding_length_out", 2560)]));
+        // A plain model whose width no head fits: not flagged.
+        write("other-plain.gguf", scan_gguf("llama", &[("block_count", 32), ("embedding_length", 4096)]));
+        let scan = scan_local_models(vec![(base.clone(), true)], 100, Duration::from_secs(2));
+        let flag = |name: &str| {
+            scan["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("{name} in scan"))
+                .clone()
+        };
+        assert_eq!(flag("built-in.gguf")["mtp"], true);
+        assert_eq!(flag("plain.gguf")["mtp"], true);
+        assert_eq!(flag("other-plain.gguf")["mtp"], false);
+        let head = flag("winnow-mtp.gguf");
+        assert_eq!(head["mtp_head"], true);
+        assert_eq!(head["mtp"], false);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn discovery_preserves_variants_and_reports_limits_and_missing_custom_roots() {
         let base = std::env::temp_dir().join(format!("noullama-scan-{}", uuid::Uuid::new_v4()));
@@ -1657,6 +1807,29 @@ mod tests {
         assert_eq!(decision_kind(&json!({"tags": ["system-one"], "gguf": {"architecture": "gemma4-assistant"}})), "unknown");
         // Only a GGUF sibling named for Winnow counts, not another file in the repo.
         assert_eq!(decision_kind(&json!({"tags": ["decision-model"], "siblings": [{"rfilename": "Winnow-README.md"}]})), "unknown");
+        // StartLux GGUFs are named for StartLux and read through the
+        // non-native layout in Auto, like Winnow.
+        assert_eq!(
+            decision_kind(&json!({
+                "id": "startlux-models/StartLux-Decision-v1.1-4B-Instant-GGUF",
+                "tags": ["decision-model", "typed-decisions"],
+                "gguf": {"architecture": "qwen35"},
+                "siblings": [{"rfilename": "StartLux-Decision-v1.1-4B-Instant-Q4_K_M.gguf"}]
+            })),
+            "non-native"
+        );
+        // LingDT advertises decisions (typed-decision tags, Decision in its
+        // name) but its backbone GGUF has no decision_type and is no Winnow:
+        // it reads through a separate decision head, so it stays unknown here.
+        assert_eq!(
+            decision_kind(&json!({
+                "id": "DreamBlooms/LingDT-Decision-Fast-1.0-GGUF",
+                "tags": ["typed-decision", "decision-making"],
+                "gguf": {"architecture": "bailingmoe3"},
+                "siblings": [{"rfilename": "lingdt-fast-1.0-q4_k_m.gguf"}]
+            })),
+            "unknown"
+        );
     }
 
     #[test]
@@ -1667,6 +1840,34 @@ mod tests {
         ));
         assert!(!decision_metadata(
             &json!({"id":"acme/chat-model", "tags":["text-generation"]})
+        ));
+        // Compound tags and a Decision in the repo name advertise a decision
+        // model even without the exact `decision` tag (LingDT's case).
+        assert!(decision_metadata(
+            &json!({"id":"DreamBlooms/LingDT-Decision-Fast-1.0-GGUF", "tags":["typed-decision","decision-making","text-classification"]})
+        ));
+        assert!(decision_metadata(
+            &json!({"id":"DreamBlooms/LingDT-Decision-Fast-1.0-GGUF", "tags":["text-classification"]})
+        ));
+        // A native GGUF block needs no decision tag, and a Winnow tag is a
+        // non-native decision model the Hub can offer too.
+        assert!(decision_metadata(&json!({"gguf": {"decision_type": "lfm3-d1"}})));
+        assert!(decision_metadata(&json!({"tags": ["winnow"], "siblings": []})));
+        // "Indecisive" merely contains the letters; it is not the word.
+        assert!(!decision_metadata(
+            &json!({"id":"acme/Indecisive-Chat-1B", "tags":["text-generation"]})
+        ));
+        assert!(!decision_metadata(
+            &json!({"id":"acme/Undecided-Chat-1B", "tags":["text-generation"]})
+        ));
+        // CamelCase and concatenated forms name it too.
+        assert!(decision_metadata(
+            &json!({"id":"acme/DecisionModel-1B", "tags":["text-generation"]})
+        ));
+        assert!(decision_metadata(&json!({"tags":["decisions"]})));
+        assert!(decision_metadata(&json!({"tags":["decisionmodel"]})));
+        assert!(decision_metadata(
+            &json!({"id":"acme/LingDTDecision-1B", "tags":["text-generation"]})
         ));
         assert!(!valid_repo("../escape"));
         assert!(!valid_repo("org/repo/extra"));

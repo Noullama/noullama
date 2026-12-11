@@ -34,7 +34,7 @@ export type CardInstance = {
 const basename = (path: string) => path.split(/[\\/]/).pop() || path;
 // UI labels for the stored decision_mode values and the layout a load resolved to.
 export const modeLabels: Record<string, string> = { auto: 'Auto', native: 'Built-in', winnow: 'Non-native model' };
-const layoutLabel = (layout: string) => layout === 'native' ? 'Built-in' : layout === 'winnow-v1' ? 'Non-native model' : layout;
+const layoutLabel = (layout: string) => layout === 'native' ? 'Native' : layout === 'winnow-v1' ? 'Non-native' : layout;
 
 // One loaded instance on the Loading tab: status, load-time settings, the
 // names the API routes to it, and its own Reload and Eject. Keyed by instance
@@ -102,8 +102,10 @@ export function InstanceCard({ instance, account, runtime, aliases, routes, disp
     ['Device', instance.device || instance.settings.device],
     ['Vision', instance.projector ? basename(instance.mmproj_path) : 'Off', instance.projector ? instance.mmproj_path : undefined],
     ['MTP', instance.mtp ? instance.mtp_path ? basename(instance.mtp_path) : 'Built-in layers' : 'Off', instance.mtp && instance.mtp_path ? instance.mtp_path : undefined],
-    // Auto shows the layout it resolved to; a forced mode is its own layout.
-    ['Decision mode', `${modeLabels[instance.settings.decision_mode] ?? instance.settings.decision_mode}${instance.layout && !['native', 'winnow'].includes(instance.settings.decision_mode) ? ` · ${layoutLabel(instance.layout)}` : ''}`],
+    // The mode it was loaded with, and the layout that mode actually
+    // resolved to once ready — for Auto, whatever Auto picked.
+    ['Decision mode', modeLabels[instance.settings.decision_mode] ?? instance.settings.decision_mode],
+    ['Loaded as', instance.layout ? layoutLabel(instance.layout) : '—', instance.layout ? undefined : 'Settled once the model is ready'],
     ['Context', `${instance.context_size.toLocaleString()} tokens`],
     ['GPU layers', instance.gpu_layers === 0 ? 'None (CPU)' : String(instance.gpu_layers)],
     ['llama.cpp', runtime],

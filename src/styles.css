@@ -151,7 +151,10 @@ small { font-size: 12.5px; color: var(--muted); }
 .hint { color: var(--text-secondary); font-size: 13px; line-height: 1.7; }
 
 /* Shell */
-.app-shell { display: flex; min-height: 100vh; }
+.app-shell { display: flex; min-height: 100vh; animation: app-in 380ms var(--ease-out) 120ms both; }
+/* Opacity only: a transform on the shell would make it the containing block
+   for the fixed sidebar while the animation fills. */
+@keyframes app-in { from { opacity: 0; } }
 .sidebar {
   width: var(--sidebar-w);
   position: fixed;
@@ -858,6 +861,15 @@ main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; }
 /* Keep the bottom of sticky and scrolling content clear of the toast, which
    grows with each download; --toast-h is its measured height. */
 .has-toast .page-content { padding-bottom: calc(var(--toast-h, 120px) + 36px); }
+/* Same for the fixed log drawer: --log-h is its height, so the bottom of
+   the page rises clear of it instead of hiding underneath. Window-scrolled
+   pages get that rise from bottom padding. The fixed-height pages (Hub,
+   Playground) scroll inside themselves instead, where padding would only
+   shrink their panes and overflow into whole-window scrolling — those give
+   up the drawer's height directly and stay unscrollable as a document. */
+.logs-open .page-content:not(.page-hub):not(.page-playground) { padding-bottom: calc(var(--log-h, 300px) + 36px); }
+.logs-open .page-content.page-hub, .logs-open .page-content.page-playground { height: calc(100vh - var(--log-h, 300px)); }
+.logs-open .hub-panes, .logs-open .playground { min-height: 0; }
 .toast-row { display: flex; align-items: center; gap: 8px; padding: 0 4px 0 0; }
 .toast-open { flex: 1; min-width: 0; display: grid; justify-content: stretch; text-align: left; gap: 2px; padding: 6px 10px; border-radius: 8px; }
 .toast-open:hover { background: var(--hover); }
@@ -958,8 +970,10 @@ label small { font-weight: 400; line-height: 1.6; }
 .api-note a { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12px; }
 
 /* Overlays */
-.log-drawer { position: fixed; bottom: 0; left: var(--sidebar-w); right: 0; height: 300px; background: var(--floating); z-index: 5; border-top: 1px solid var(--edge-floating); box-shadow: var(--elevation-menu); display: flex; flex-direction: column; }
+.log-drawer { position: fixed; bottom: 0; left: var(--sidebar-w); right: 0; height: var(--log-h, 300px); background: var(--floating); z-index: 5; border-top: 1px solid var(--edge-floating); box-shadow: var(--elevation-menu); display: flex; flex-direction: column; }
 .log-drawer pre { padding: 4px 18px 16px; overflow: auto; flex: 1; font-size: 12.5px; line-height: 1.75; color: var(--text-secondary); }
+.log-path { display: flex; align-items: center; gap: 8px; padding: 6px 18px; border-bottom: 1px solid var(--edge-floating); font-size: 12.5px; color: var(--text-secondary); }
+.log-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quit-dialog { position: fixed; inset: 0; margin: auto; width: min(420px, calc(100vw - 40px)); max-width: none; padding: 28px; background: var(--floating); border: 1px solid var(--edge-floating); border-radius: var(--r-modal); color: var(--text); text-align: center; box-shadow: var(--elevation-modal); }
 .quit-dialog::backdrop { background: var(--scrim); }
 .quit-dialog > svg { margin-bottom: 14px; color: var(--muted); }
@@ -1000,6 +1014,8 @@ label small { font-weight: 400; line-height: 1.6; }
 @media (max-width: 1240px) {
   .playground { grid-template-columns: minmax(0, 1fr); }
   .page-content.page-playground { height: auto; }
+  /* Window-scrolled at this width, so the log drawer clears via padding. */
+  .logs-open .page-content.page-playground { height: auto; padding-bottom: calc(var(--log-h, 300px) + 36px); }
   .playground { min-height: 0; }
   .playground-main { overflow: visible; }
   .run-settings { order: -1; }
@@ -1016,6 +1032,8 @@ label small { font-weight: 400; line-height: 1.6; }
   .runtime-card { height: 48px; }
   .page-content { padding: 22px 20px 40px; }
   .page-content.page-hub { height: auto; }
+  /* Window-scrolled at this width, so the log drawer clears via padding. */
+  .logs-open .page-content.page-hub { height: auto; padding-bottom: calc(var(--log-h, 300px) + 36px); }
   .hub-panes { grid-template-columns: minmax(0, 1fr); min-height: 0; }
   .hub-list, .hub-detail { overflow: visible; }
   .form-grid { grid-template-columns: minmax(0, 1fr); }
