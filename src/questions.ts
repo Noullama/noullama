@@ -4,6 +4,9 @@ export type ChoiceOption = {
   id: string;
   key: string;
   description: string;
+  // True only for a description loaded as JSON null and not yet edited;
+  // serializes back to null (see serializeQuestionCards).
+  nullDescription?: boolean;
 };
 
 export type ScoreLevel = {
@@ -23,6 +26,12 @@ export type QuestionCard = {
   scoreLevels: ScoreLevel[];
   yesMeans: string;
   noMeans: string;
+  // Whether criteria.true/false were present when loaded (or edited since);
+  // lets a present-but-blank description round-trip exactly.
+  yesPresent?: boolean;
+  noPresent?: boolean;
+  // Whether a noul criteria object was present when loaded, so {} round-trips.
+  criteriaPresent?: boolean;
   extraFields: Record<string, unknown>;
 };
 
@@ -77,6 +86,9 @@ export function createQuestionCard(existingNames: string[]): QuestionCard {
     scoreLevels: defaultScoreLevels(),
     yesMeans: '',
     noMeans: '',
+    yesPresent: false,
+    noPresent: false,
+    criteriaPresent: false,
     extraFields: {},
   };
 }
@@ -93,6 +105,10 @@ function unsupportedReason(rawQuestion: unknown): string | null {
     if (typeof type === 'string') return `Unknown type "${type.length > 32 ? `${type.slice(0, 32)}…` : type}"`;
     return type === undefined ? 'Question type is missing' : 'Question type must be text';
   }
+  // Mirror the backend: instructions must be present text/object/array.
+  const instructions = rawQuestion.instructions;
+  if (instructions === undefined) return 'Instructions are missing';
+  if (typeof instructions !== 'string' && (instructions === null || typeof instructions !== 'object')) return 'Instructions must be text or structured JSON';
   const criteria = rawQuestion.criteria;
   if (type === 'choice') {
     if (!isPlainObject(criteria)) return 'Choice criteria must be an options object';
@@ -134,16 +150,17 @@ export function parseQuestionsJson(jsonText: string): QuestionCard[] {
     const type = q.type as QuestionType;
 
     const rawInstructions = q.instructions;
-    const isStringInstructions = typeof rawInstructions === 'string' || rawInstructions === undefined;
-    const instructionsText = typeof rawInstructions === 'string' ? rawInstructions : '';
-    const instructionsJson = rawInstructions === undefined
-      ? '""'
-      : JSON.stringify(rawInstructions, null, 2);
+    const isStringInstructions = typeof rawInstructions === 'string';
+    const instructionsText = isStringInstructions ? rawInstructions : '';
+    const instructionsJson = JSON.stringify(rawInstructions, null, 2);
 
     let choiceOptions = defaultChoiceOptions();
     let scoreLevels = defaultScoreLevels();
     let yesMeans = '';
     let noMeans = '';
+    let yesPresent = false;
+    let noPresent = false;
+    let criteriaPresent = false;
 
     const rawCriteria = q.criteria;
     if (type === 'choice' && rawCriteria && typeof rawCriteria === 'object' && !Array.isArray(rawCriteria)) {
@@ -151,7 +168,8 @@ export function parseQuestionsJson(jsonText: string): QuestionCard[] {
       choiceOptions = entries.map(([k, v]) => ({
         id: uid('opt'),
         key: k,
-        description: typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v),
+        description: typeof v === 'string' ? v : '',
+        ...(v === null ? { nullDescription: true } : {}),
       }));
     } else if (type === 'score' && Array.isArray(rawCriteria)) {
       scoreLevels = rawCriteria.map(item => ({
@@ -160,11 +178,15 @@ export function parseQuestionsJson(jsonText: string): QuestionCard[] {
       }));
     } else if (type === 'noul' && rawCriteria && typeof rawCriteria === 'object' && !Array.isArray(rawCriteria)) {
       const crit = rawCriteria as Record<string, unknown>;
+      criteriaPresent = true;
+      yesPresent = 'true' in crit;
+      noPresent = 'false' in crit;
       if (typeof crit.true === 'string') yesMeans = crit.true;
       if (typeof crit.false === 'string') noMeans = crit.false;
     }
 
-    const extraFields: Record<string, unknown> = {};
+    // Null-prototype so a "__proto__" field is an own key, not a prototype set.
+    const extraFields: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(q)) {
       if (k !== 'type' && k !== 'instructions' && k !== 'criteria') {
         extraFields[k] = v;
@@ -183,6 +205,9 @@ export function parseQuestionsJson(jsonText: string): QuestionCard[] {
       scoreLevels,
       yesMeans,
       noMeans,
+      yesPresent,
+      noPresent,
+      criteriaPresent,
       extraFields,
     });
   }
@@ -209,6 +234,7 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
         field: 'name',
         message: 'Question name cannot be empty.',
         blockingSerialize: true,
+        hard: true,
       });
     } else if (seenNames.has(trimmedName)) {
       issues.push({
@@ -223,6 +249,15 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
     }
 
     const label = trimmedName || 'Question';
+
+    if (card.extraFields.multiple === true) {
+      issues.push({
+        cardId: card.id,
+        message: `${label}: multiple-choice selection is not supported by the pinned runtime.`,
+        blockingSerialize: true,
+        hard: true,
+      });
+    }
 
     if (card.instructionsMode === 'json') {
       try {
@@ -276,6 +311,7 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
             field: 'options',
             message: `${label}: option name cannot be empty.`,
             blockingSerialize: true,
+            hard: true,
           });
         } else if (seenOptions.has(optKey)) {
           issues.push({
@@ -307,11 +343,48 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
   return issues;
 }
 
+// First semantic error in a parsed questions object, mirroring the backend
+// (validate_request, plus compile's empty-name/key and count caps), or ''.
+// Noul criteria are deliberately not checked: the backend ignores them.
+export function validateQuestionsObject(value: unknown): string {
+  if (!isPlainObject(value)) return 'Questions must be a JSON object with at least one named question.';
+  const entries = Object.entries(value);
+  if (entries.length === 0) return 'Questions must be a JSON object with at least one named question.';
+  if (entries.length > 256) return 'Questions must contain at most 256 named questions.';
+  for (const [name, q] of entries) {
+    if (name === '') return 'Question name cannot be empty.';
+    if (!isPlainObject(q)) return `Question "${name}": must be an object.`;
+    if (q.multiple === true) return `Question "${name}": multiple-choice selection is not supported by the pinned runtime.`;
+    const instructions = q.instructions;
+    if (typeof instructions === 'string' ? !instructions.trim() : !isPlainObject(instructions) && !Array.isArray(instructions)) {
+      return `Question "${name}": instructions must contain the question.`;
+    }
+    if (q.type === 'choice') {
+      const criteria = q.criteria;
+      if (!isPlainObject(criteria) || Object.keys(criteria).length < 2 || Object.keys(criteria).length > 64
+        || Object.keys(criteria).some(key => key === '')
+        || !Object.values(criteria).every(v => typeof v === 'string' || v === null)) {
+        return `Question "${name}": choice needs 2–64 criteria with string or null descriptions.`;
+      }
+    } else if (q.type === 'score') {
+      const criteria = q.criteria;
+      if (!Array.isArray(criteria) || criteria.length < 2 || criteria.length > 10 || !criteria.every(v => typeof v === 'string')) {
+        return `Question "${name}": score needs 2–10 descriptions, ordered lowest first.`;
+      }
+    } else if (q.type !== 'noul') {
+      return `Question "${name}": supported question types are choice, score, and noul.`;
+    }
+  }
+  return '';
+}
+
 export function serializeQuestionCards(cards: QuestionCard[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  // Null-prototype so "__proto__" names/keys stay own properties (see parse).
+  const out: Record<string, unknown> = Object.create(null);
   for (const card of cards) {
-    const key = card.name.trim();
-    if (!key) continue;
+    // Names/keys serialize exactly as on the card; only trimmed-empty is skipped.
+    const key = card.name;
+    if (!key.trim()) continue;
 
     let instructions: unknown = card.instructionsText;
     if (card.instructionsMode === 'json') {
@@ -326,23 +399,21 @@ export function serializeQuestionCards(cards: QuestionCard[]): Record<string, un
     q.instructions = instructions;
 
     if (card.type === 'choice') {
-      const criteria: Record<string, string | null> = {};
+      const criteria: Record<string, string | null> = Object.create(null);
       for (const opt of card.choiceOptions) {
-        const optKey = opt.key.trim();
-        if (!optKey) continue;
-        const desc = opt.description.trim();
-        criteria[optKey] = desc ? opt.description : null;
+        if (!opt.key.trim()) continue;
+        criteria[opt.key] = opt.nullDescription && opt.description === '' ? null : opt.description;
       }
       q.criteria = criteria;
     } else if (card.type === 'score') {
       q.criteria = card.scoreLevels.map(lvl => lvl.description);
     } else if (card.type === 'noul') {
-      const yes = card.yesMeans.trim();
-      const no = card.noMeans.trim();
-      if (yes || no) {
-        const criteria: Record<string, string> = {};
-        if (yes) criteria.true = card.yesMeans;
-        if (no) criteria.false = card.noMeans;
+      const includeYes = card.yesPresent || !!card.yesMeans.trim();
+      const includeNo = card.noPresent || !!card.noMeans.trim();
+      if (includeYes || includeNo || card.criteriaPresent) {
+        const criteria: Record<string, string> = Object.create(null);
+        if (includeYes) criteria.true = card.yesMeans;
+        if (includeNo) criteria.false = card.noMeans;
         q.criteria = criteria;
       }
     }

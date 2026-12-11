@@ -54,9 +54,10 @@ import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 import { ArrowCircleUpIcon as CircleArrowUp } from '@phosphor-icons/react/dist/icons/ArrowCircleUp';
 import { buildRequest, convertState, presets } from './presets';
 import { EasyQuestions, CleanPlus } from './EasyQuestions';
-import { createQuestionCard, parseQuestionsJson, serializeQuestionCards, validateQuestionCards, type QuestionCard } from './questions';
+import { createQuestionCard, parseQuestionsJson, serializeQuestionCards, validateQuestionCards, validateQuestionsObject, type QuestionCard } from './questions';
 import { QuitDialog } from './QuitDialog';
 import { DeletePresetDialog } from './DeletePresetDialog';
+import { DiscardPresetDialog } from './DiscardPresetDialog';
 import { CopyButton } from './CopyButton';
 import { KeepContext } from './KeepContext';
 import { ModelAliases, ModelRouting, type Route as ApiRoute } from './ModelNames';
@@ -197,6 +198,9 @@ function App() {
   const [savedPresets, setSavedPresets] = useState<SavedPreset[]>([]);
   const [presetName, setPresetName] = useState('');
   const [presetToDelete, setPresetToDelete] = useState<SavedPreset | null>(null);
+  // Unsaved questions/state/name edits since the last preset load or save.
+  const [presetDirty, setPresetDirty] = useState(false);
+  const [pendingPreset, setPendingPreset] = useState<string | null>(null);
   // Keep context switches shown at once while set_instance_keep_context saves,
   // by instance id; the snapshot is the truth after.
   const [dismissedApi, setDismissedApi] = useState<string | null>(null);
@@ -600,26 +604,41 @@ function App() {
   }
   function selectPreset(id: string) {
     const saved = savedPresets.find(p => p.id === id);
-    // Parse before touching any state, so a malformed saved preset leaves
-    // the current preset, questions and cards untouched.
+    const builtin = saved ? null : presets.find(p => p.id === id)!;
+    const qJson = pretty(saved ? saved.questions : builtin!.questions);
+    // Parse before touching any state, so a corrupt preset leaves the current
+    // preset, questions and cards untouched. A valid JSON object the Easy
+    // gate refuses still loads, into JSON view instead (cards left as-is:
+    // unconsumed there, and switching to Easy re-parses and refuses).
+    let cards: QuestionCard[] | null = null;
+    let refused: unknown = null;
     try {
-      if (saved) {
-        const qJson = pretty(saved.questions);
-        const cards = parseQuestionsJson(qJson);
-        setPreset(saved.id); setQuestions(qJson); setQuestionCards(cards); setContent(saved.state); setStateMode(saved.state_mode); setPresetName(saved.name);
-      } else {
-        const p = presets.find(p => p.id === id)!;
-        const qJson = pretty(p.questions);
-        const cards = parseQuestionsJson(qJson);
-        setPreset(id); setQuestions(qJson); setQuestionCards(cards); setContent(p.state); setStateMode('text'); setPresetName('');
-      }
+      cards = parseQuestionsJson(qJson);
     } catch (e) {
-      setNotice({ text: errorText(e), error: true });
-      return;
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(qJson); } catch { parsed = null; }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setNotice({ text: errorText(e), error: true });
+        return;
+      }
+      refused = e;
     }
+    setPreset(saved ? saved.id : id);
+    setQuestions(qJson);
+    if (cards) setQuestionCards(cards); else setQuestionsMode('json');
+    setContent(saved ? saved.state : builtin!.state);
+    setStateMode(saved ? saved.state_mode : 'text');
+    setPresetName(saved ? saved.name : '');
     setStateMemory(null);
+    setPresetDirty(false);
+    if (refused) setNotice({ text: `Loaded in JSON view: ${errorText(refused)}`, error: true });
+  }
+  function choosePreset(id: string) {
+    if (presetDirty) { setPendingPreset(id); return; }
+    selectPreset(id);
   }
   function updateEasyQuestions(next: QuestionCard[]) {
+    setPresetDirty(true);
     setQuestionCards(next);
     const issues = validateQuestionCards(next);
     if (!issues.some(i => i.blockingSerialize)) {
@@ -668,6 +687,7 @@ function App() {
       const request = buildRequest(questions, stateDraft.get(), stateMode);
       const next = await invoke<SavedPreset[]>('save_preset', { preset: { id: preset.startsWith('saved-') ? preset : '', name: presetName, questions: request.questions, state: stateDraft.get(), state_mode: stateMode } });
       setSavedPresets(next);
+      setPresetDirty(false);
       const saved = next.find(p => p.name.toLowerCase() === presetName.trim().toLowerCase());
       if (saved) { setPreset(saved.id); setPresetName(saved.name); }
       setNotice({ text: 'Custom preset saved.', error: false });
@@ -962,7 +982,10 @@ function App() {
       const firstIssue = easyQuestionIssues[0]?.message ?? '';
       return { count: questionCards.length, error: firstIssue };
     }
-    try { return { count: Object.keys(buildRequest(questions, '', 'text').questions as object).length, error: '' }; }
+    try {
+      const built = buildRequest(questions, '', 'text');
+      return { count: Object.keys(built.questions as object).length, error: validateQuestionsObject(built.questions) };
+    }
     catch (e) { return { count: 0, error: errorText(e) }; }
   }, [questionsMode, easyQuestionIssues, questionCards.length, questions]);
   const questionError = questionValidation.error;
@@ -975,7 +998,10 @@ function App() {
     let previous: string | undefined;
     let error = '';
     return (content: string) => {
-      if (questionError || stateMode === 'text') return questionError;
+      // Easy-mode question issues show in the Questions footer/cards, not here;
+      // Run/Save gating on them is explicit at those buttons.
+      const questionsError = questionsMode === 'json' ? questionError : '';
+      if (questionsError || stateMode === 'text') return questionsError;
       if (content !== previous) {
         previous = content;
         try { JSON.parse(content); error = ''; }
@@ -983,7 +1009,7 @@ function App() {
       }
       return error;
     };
-  }, [questionError, stateMode]);
+  }, [questionError, questionsMode, stateMode]);
 
   const [pageTitle, pageSubtitle] = pages[tab];
   const repoLike = /^[\w.-]+\/[\w.-]+$/.test(query.trim()) && !models.some(m => m.id === query.trim());
@@ -1053,7 +1079,7 @@ function App() {
             <PlaygroundSubscriber store={stateDraft}>{content => {
               const jsonError = validateDraft(content);
               return <>
-            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { setContent(value); }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onRemove={index => { setImages(current => current.filter((_, i) => i !== index)); }}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setImages([]); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
+            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { if (value !== stateDraft.get()) { setContent(value); setPresetDirty(true); } }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); setPresetDirty(true); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onRemove={index => { setImages(current => current.filter((_, i) => i !== index)); }}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setPresetDirty(true); setImages([]); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
             <Reveal open={jsonError || !ready} swapKey={String(!!jsonError)}>{(jsonError || !ready) && <p className="run-hint">{jsonError ? <span className="invalid">{jsonError}</span> : 'Load a model to run a decision.'}</p>}</Reveal>
               </>;
             }}</PlaygroundSubscriber>
@@ -1064,8 +1090,8 @@ function App() {
           <aside className="run-settings" aria-label="Run settings">
             <h2>Run settings</h2>
             <div className="rail-top-grid"><div className="rail-section rail-model"><div className="rail-label">Model</div>{instances.length ? <Select label="Playground model" value={activeInstance?.id ?? ''} options={instances.map(i => ({ value: i.id, label: `${apiName(i)}${i.slot > 1 ? ` · instance ${i.slot}` : ''}${i.ready ? '' : ' (loading)'}` }))} onChange={setPlayModel}/> : <p className="rail-note">No model loaded. Load one in <button type="button" className="ghost inline" onClick={() => setTab('loading')}>Loading</button>.</p>}<Reveal open={activeInstance && exampleFor(activeInstance)} className="rail-note-reveal">{activeInstance && exampleFor(activeInstance) && <p className="rail-note">In the local API, send <code>"model": "{exampleFor(activeInstance)}"</code>.</p>}</Reveal></div>
-            <div className="rail-section"><KeepContext on={!!activeInstance && keepsContext(activeInstance)} entries={playContext.entries} lastFlushed={playContext.last_flushed} scope={instances.length > 1 && activeInstance ? `for ${apiName(activeInstance)}` : undefined} disabled={!desktop || !activeInstance} onToggle={on => { if (activeInstance) void toggleKeepContext(activeInstance.id, on); }} onClear={() => { if (activeInstance) void clearContext(activeInstance.id); }}/></div></div><div className="rail-section"><div className="rail-label">Preset</div><div className="preset-chips">{presets.map((p, i) => { const Icon = icons[i]; return <button key={p.id} className={`preset-chip ${p.id === preset ? 'selected' : ''}`} aria-pressed={p.id === preset} title={p.subtitle} onClick={() => selectPreset(p.id)}><Icon size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.title}</button>; })}{savedPresets.map(p => <span className={`preset-chip saved ${p.id === preset ? 'selected' : ''}`} key={p.id}><button aria-pressed={p.id === preset} onClick={() => selectPreset(p.id)}><FileJson size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.name}</button><button className="icon-button small chip-remove" aria-label={`Delete preset ${p.name}`} title={`Delete ${p.name}`} {...busyButton(isBusy('preset'))} onClick={() => setPresetToDelete(p)}><X size={13}/></button></span>)}</div><Reveal open swapKey={preset}><p className="rail-note">{presets.find(p => p.id === preset)?.subtitle ?? (preset.startsWith('saved-') ? 'Custom preset' : 'Custom questions')}</p></Reveal></div>
-            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions</span><div className="heading-actions"><SegmentedControl label="Questions format"><button type="button" className={questionsMode === 'easy' ? 'on' : ''} aria-pressed={questionsMode === 'easy'} onClick={() => switchQuestionsMode('easy')}>Easy</button><button type="button" className={questionsMode === 'json' ? 'on' : ''} aria-pressed={questionsMode === 'json'} onClick={() => switchQuestionsMode('json')}>JSON</button></SegmentedControl>{questionsMode === 'easy' ? <button type="button" className="ghost compact" onClick={addEasyQuestion}><CleanPlus size={14}/> Add</button> : <button type="button" className="ghost compact" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button>}<button type="button" className="icon-button" aria-label="Copy questions" disabled={questionsMode === 'easy' && (!easyCanSerialize || questionCards.length === 0)} onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div>{questionsMode === 'easy' ? <EasyQuestions cards={questionCards} issues={easyQuestionIssues} onChange={updateEasyQuestions} onAddQuestion={addEasyQuestion}/> : <JsonEditor label="Questions JSON" value={questions} onChange={value => { setQuestions(value); }}/>}<div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/>{questionError ? (questionsMode === 'easy' ? (questionCards.length === 0 ? 'Add a question' : 'Check questions') : 'Check JSON') : `${questionValidation.count} ${questionValidation.count === 1 ? 'question' : 'questions'}`}</span><form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} value={presetName} onChange={e => setPresetName(e.target.value)}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form></div></section>
+            <div className="rail-section"><KeepContext on={!!activeInstance && keepsContext(activeInstance)} entries={playContext.entries} lastFlushed={playContext.last_flushed} scope={instances.length > 1 && activeInstance ? `for ${apiName(activeInstance)}` : undefined} disabled={!desktop || !activeInstance} onToggle={on => { if (activeInstance) void toggleKeepContext(activeInstance.id, on); }} onClear={() => { if (activeInstance) void clearContext(activeInstance.id); }}/></div></div><div className="rail-section"><div className="rail-label">Preset</div><div className="preset-chips">{presets.map((p, i) => { const Icon = icons[i]; return <button key={p.id} className={`preset-chip ${p.id === preset ? 'selected' : ''}`} aria-pressed={p.id === preset} title={p.subtitle} {...busyButton(isBusy('preset'))} onClick={() => choosePreset(p.id)}><Icon size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.title}</button>; })}{savedPresets.map(p => <span className={`preset-chip saved ${p.id === preset ? 'selected' : ''}`} key={p.id}><button aria-pressed={p.id === preset} {...busyButton(isBusy('preset'))} onClick={() => choosePreset(p.id)}><FileJson size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.name}</button><button className="icon-button small chip-remove" aria-label={`Delete preset ${p.name}`} title={`Delete ${p.name}`} {...busyButton(isBusy('preset'))} onClick={() => setPresetToDelete(p)}><X size={13}/></button></span>)}</div><Reveal open swapKey={preset}><p className="rail-note">{presets.find(p => p.id === preset)?.subtitle ?? (preset.startsWith('saved-') ? 'Custom preset' : 'Custom questions')}</p></Reveal></div>
+            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions</span><div className="heading-actions"><SegmentedControl label="Questions format"><button type="button" className={questionsMode === 'easy' ? 'on' : ''} aria-pressed={questionsMode === 'easy'} onClick={() => switchQuestionsMode('easy')}>Easy</button><button type="button" className={questionsMode === 'json' ? 'on' : ''} aria-pressed={questionsMode === 'json'} onClick={() => switchQuestionsMode('json')}>JSON</button></SegmentedControl>{questionsMode === 'easy' ? <button type="button" className="ghost compact" onClick={addEasyQuestion}><CleanPlus size={14}/> Add</button> : <button type="button" className="ghost compact" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button>}<button type="button" className="icon-button" aria-label="Copy questions" disabled={questionsMode === 'easy' && (!easyCanSerialize || questionCards.length === 0)} onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div>{questionsMode === 'easy' ? <EasyQuestions cards={questionCards} issues={easyQuestionIssues} onChange={updateEasyQuestions} onAddQuestion={addEasyQuestion}/> : <JsonEditor label="Questions JSON" value={questions} onChange={value => { if (value !== questions) { setQuestions(value); setPresetDirty(true); } }}/>}<div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/><span className="editor-footer-text" title={questionError || undefined}>{questionError ? (questionsMode === 'easy' ? (questionCards.length === 0 ? 'Add a question' : questionError) : `Check JSON: ${questionError}`) : `${questionValidation.count} ${questionValidation.count === 1 ? 'question' : 'questions'}`}</span></span><form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} disabled={isBusy('preset')} value={presetName} onChange={e => { setPresetName(e.target.value); setPresetDirty(true); }}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !!questionError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form></div></section>
             </aside>
         </div>}
         {tab === 'models' && <>
@@ -1296,6 +1322,7 @@ function App() {
       onEject={id => { void (async () => { try { if (hideCrowded) await invoke('set_memory_preference', { key: 'hide_crowded_load_warning', value: true }); const replace = crowdedWarning?.replace ?? null; setCrowdedWarning(null); await loadSelected({ replace, ejectOther: id }); } catch (e) { setNotice({ text: errorText(e), error: true }); } })(); }}/>
     {updates && <UpdatesDialog open={updatesOpen} view={{ ...updates, ...preferenceWrites.drafts.prefs }} onClose={() => setUpdatesOpen(false)} onCheck={() => { void updateCommand('check_for_update'); }} onInstall={() => { void updateCommand('install_update'); }} onPrefs={changeUpdatePrefs} prefsSaving={!!preferenceWrites.drafts.prefs}/>}
     <DeletePresetDialog name={presetToDelete?.name ?? null} pending={isBusy('preset')} onCancel={() => setPresetToDelete(null)} onConfirm={() => { if (presetToDelete) void trashPreset(presetToDelete.id); }}/>
+    <DiscardPresetDialog open={pendingPreset !== null} pending={isBusy('preset')} onCancel={() => setPendingPreset(null)} onConfirm={() => { const id = pendingPreset; setPendingPreset(null); if (id) selectPreset(id); }}/>
     <QuitDialog open={quitPrompt} pending={isBusy('quit') || isBusy('cancel-quit')} loaded={snapshot ? snapshot.instances.length : null} onCancel={() => { setQuitPrompt(false); void action('cancel-quit', async () => { await invoke('cancel_quit'); }); }} onConfirm={() => { void action('quit', async () => { await invoke('quit_app'); }); }}/>
     <Reveal open={showLogs} className="log-reveal">{showLogs && <div className="log-drawer"><div className="panel-heading"><span><Terminal size={16}/> Runtime activity</span><button className="icon-button" aria-label="Close runtime logs" onClick={() => setShowLogs(false)}><X size={17}/></button></div><pre>{snapshot?.logs.join('\n') || 'No runtime activity yet.'}</pre></div>}</Reveal>
   </div>;

@@ -135,7 +135,8 @@ test('easy questions builder round-trips every built-in preset and validates dup
     const json = JSON.stringify(preset.questions, null, 2);
     const cards = parseQuestionsJson(json);
     assert.deepEqual(validateQuestionCards(cards), []);
-    assert.deepEqual(serializeQuestionCards(cards), preset.questions);
+    // JSON round trip: serialize returns null-prototype containers.
+    assert.deepEqual(JSON.parse(JSON.stringify(serializeQuestionCards(cards))), preset.questions);
   }
   const q1 = createQuestionCard([]);
   const q2 = { ...createQuestionCard([q1.name]), name: q1.name };
@@ -158,6 +159,10 @@ test('unsupported questions are refused instead of being fabricated', async () =
     [{ badScore: { type: 'score', instructions: 'Rate', criteria: ['low', 2] } }, /score levels must be text/],
     [{ badNoulTrue: { type: 'noul', instructions: '?', criteria: { true: 42, false: 'no' } } }, /yes\/no criteria must be text/],
     [{ badNoulExtra: { type: 'noul', instructions: '?', criteria: { true: 'yes', maybe: 'gradually' } } }, /yes\/no criteria has extra keys/],
+    [{ noInstructions: { type: 'noul' } }, /Question "noInstructions" can't be shown in Easy view: instructions are missing/],
+    [{ nullInstructions: { type: 'noul', instructions: null } }, /Question "nullInstructions" can't be shown in Easy view: instructions must be text or structured JSON/],
+    [{ numericInstructions: { type: 'noul', instructions: 42 } }, /instructions must be text or structured JSON/],
+    [{ boolInstructions: { type: 'choice', instructions: true, criteria: { a: 'A', b: 'B' } } }, /instructions must be text or structured JSON/],
   ];
   for (const [questions, pattern] of cases) {
     assert.throws(() => parseQuestionsJson(JSON.stringify(questions)), pattern);
@@ -166,5 +171,97 @@ test('unsupported questions are refused instead of being fabricated', async () =
   const good = { type: 'choice', instructions: 'Pick', criteria: { a: 'A', b: null } };
   assert.throws(() => parseQuestionsJson(JSON.stringify({ good, rank: { type: 'rank', criteria: {} } })), /Question "rank"/);
   // Supported entries still parse and serialize as before.
-  assert.deepEqual(serializeQuestionCards(parseQuestionsJson(JSON.stringify({ good }))), { good });
+  assert.deepEqual(JSON.parse(JSON.stringify(serializeQuestionCards(parseQuestionsJson(JSON.stringify({ good }))))), { good });
+});
+
+test('__proto__ keys survive an Easy round trip', async () => {
+  const { parseQuestionsJson, serializeQuestionCards } = await import('./questions.ts');
+  // Compare through a JSON round trip: deepStrictEqual distinguishes
+  // null-prototype objects from the plain objects JSON.parse produces.
+  const roundTrip = (json: string) => JSON.parse(JSON.stringify(serializeQuestionCards(parseQuestionsJson(json))));
+  const byName = '{"__proto__":{"type":"noul","instructions":"x"}}';
+  assert.deepEqual(roundTrip(byName), JSON.parse(byName));
+  // Spread into `q` defines properties, so an extra "__proto__" field survives too.
+  const byExtra = '{"q":{"type":"noul","instructions":"x","__proto__":{"note":1}}}';
+  assert.deepEqual(roundTrip(byExtra), JSON.parse(byExtra));
+  const byOption = '{"q":{"type":"choice","instructions":"x","criteria":{"__proto__":"A","b":"B"}}}';
+  assert.deepEqual(roundTrip(byOption), JSON.parse(byOption));
+  assert.ok(JSON.stringify(serializeQuestionCards(parseQuestionsJson(byName))).includes('"__proto__"'));
+});
+
+test('structured and empty-string instructions still parse and round-trip', async () => {
+  const { parseQuestionsJson, serializeQuestionCards } = await import('./questions.ts');
+  const roundTrip = (value: unknown) => JSON.parse(JSON.stringify(serializeQuestionCards(parseQuestionsJson(JSON.stringify(value)))));
+  for (const instructions of [{ a: 1 }, [1, 2], '']) {
+    const value = { q: { type: 'noul', instructions } };
+    assert.deepEqual(roundTrip(value), value);
+  }
+});
+
+test('Easy round trip preserves names, keys, descriptions and noul presence exactly', async () => {
+  const { parseQuestionsJson, serializeQuestionCards } = await import('./questions.ts');
+  const roundTrip = (json: string) => JSON.parse(JSON.stringify(serializeQuestionCards(parseQuestionsJson(json))));
+  const cases = [
+    '{"  q  ":{"type":"choice","instructions":"x","criteria":{"  a  ":"A","b":"B"}}}',
+    '{"q":{"type":"choice","instructions":"x","criteria":{"a":"","b":"B"}}}',
+    '{"q":{"type":"choice","instructions":"x","criteria":{"a":"  ","b":"B"}}}',
+    '{"q":{"type":"choice","instructions":"x","criteria":{"a":null,"b":"B"}}}',
+    '{"q":{"type":"noul","instructions":"x","criteria":{}}}',
+    '{"q":{"type":"noul","instructions":"x","criteria":{"true":""}}}',
+    '{"q":{"type":"noul","instructions":"x","criteria":{"true":"  "}}}',
+    '{"q":{"type":"noul","instructions":"x","criteria":{"false":"No"}}}',
+  ];
+  for (const json of cases) assert.deepEqual(roundTrip(json), JSON.parse(json), json);
+  // A null description the user then edits (flag cleared) serializes as typed text.
+  const cards = parseQuestionsJson('{"q":{"type":"choice","instructions":"x","criteria":{"a":null,"b":"B"}}}');
+  cards[0].choiceOptions[0] = { ...cards[0].choiceOptions[0], description: '', nullDescription: false };
+  assert.deepEqual(JSON.parse(JSON.stringify(serializeQuestionCards(cards))),
+    JSON.parse('{"q":{"type":"choice","instructions":"x","criteria":{"a":"","b":"B"}}}'));
+});
+
+test('semantic validation mirrors the backend predicates', async () => {
+  const { validateQuestionsObject, parseQuestionsJson } = await import('./questions.ts');
+  const validChoice = { type: 'choice', instructions: 'Pick', criteria: { a: 'A', b: null } };
+  const validScore = { type: 'score', instructions: 'Rate', criteria: ['low', 'high'] };
+  const validNoul = { type: 'noul', instructions: '?' };
+  assert.equal(validateQuestionsObject({ c: validChoice, s: validScore, n: validNoul }), '');
+  // Top level and entry shape.
+  for (const bad of [null, [], {}, 'x', 42]) assert.ok(validateQuestionsObject(bad), String(bad));
+  assert.match(validateQuestionsObject({ x: 'hello' }), /Question "x"/);
+  assert.match(validateQuestionsObject(JSON.parse('{"":{"type":"noul","instructions":"?"}}')), /name cannot be empty/);
+  // Instructions: present, string trimmed non-empty, object/array allowed.
+  for (const instructions of [undefined, null, 42, true, '', '   ']) {
+    assert.match(validateQuestionsObject({ q: { type: 'noul', instructions } }), /instructions must contain/, String(instructions));
+  }
+  for (const instructions of [{}, [], { a: 1 }]) assert.equal(validateQuestionsObject({ q: { type: 'noul', instructions } }), '');
+  // Type and the multiple flag.
+  assert.match(validateQuestionsObject({ q: { type: 'rank', instructions: 'x' } }), /supported question types/);
+  assert.match(validateQuestionsObject({ q: { ...validChoice, multiple: true } }), /multiple-choice/);
+  assert.equal(validateQuestionsObject({ q: { ...validChoice, multiple: false } }), '');
+  // Choice: object of 2–64 non-empty keys with string|null values.
+  const many = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`k${i}`, 'v']));
+  for (const criteria of [undefined, ['a', 'b'], { a: 'A' }, many, { '': 'A', b: 'B' }, { a: 1, b: 'B' }, { a: { note: 'x' }, b: 'B' }]) {
+    assert.match(validateQuestionsObject({ q: { type: 'choice', instructions: 'x', criteria } }), /choice needs 2–64/, JSON.stringify(criteria)?.slice(0, 40));
+  }
+  assert.equal(validateQuestionsObject({ q: { type: 'choice', instructions: 'x', criteria: Object.fromEntries(Object.entries(many).slice(0, 64)) } }), '');
+  // Score: array of 2–10 strings.
+  for (const criteria of [undefined, { a: 'A' }, ['only'], Array(11).fill('L'), ['low', 2], ['low', null]]) {
+    assert.match(validateQuestionsObject({ q: { type: 'score', instructions: 'x', criteria } }), /score needs 2–10/);
+  }
+  // Noul criteria are not flagged here (backend ignores them; B2 untouched)…
+  for (const criteria of [null, 'junk', [1], { maybe: 'x' }, { true: 42 }]) {
+    assert.equal(validateQuestionsObject({ q: { type: 'noul', instructions: 'x', criteria } }), '', JSON.stringify(criteria));
+  }
+  // …but Easy still refuses that shape.
+  assert.throws(() => parseQuestionsJson('{"q":{"type":"noul","instructions":"x","criteria":null}}'), /yes\/no criteria must be an object/);
+});
+
+test('Easy validation flags a preserved multiple flag as blocking', async () => {
+  const { parseQuestionsJson, validateQuestionCards } = await import('./questions.ts');
+  const cards = parseQuestionsJson(JSON.stringify({ q: { type: 'choice', instructions: 'x', criteria: { a: 'A', b: 'B' }, multiple: true } }));
+  const issues = validateQuestionCards(cards);
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].message, /^q: multiple-choice/);
+  assert.equal(issues[0].blockingSerialize, true);
+  assert.equal(issues[0].hard, true);
 });

@@ -92,7 +92,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
         const cardIssues = issues.filter(i => i.cardId === card.id);
         const nameInvalid = cardIssues.some(i => i.field === 'name' && i.hard);
         const instructionsInvalid = cardIssues.some(i => i.field === 'instructions' && i.hard);
-        const firstCardIssue = cardIssues.find(i => i.hard)?.message ?? null;
 
         return (
           <div className="question-card" key={card.id} id={`question-card-${card.id}`}>
@@ -137,8 +136,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                 <label className="question-field-label" htmlFor={`q-inst-${card.id}`}>
                   Question prompt
                 </label>
-                {(card.instructionsMode === 'json' || card.instructionsJsonLocked) && (
-                  <SegmentedControl label={`Question ${index + 1} instructions format`}>
+                <SegmentedControl label={`Question ${index + 1} instructions format`}>
                     <button
                       type="button"
                       className={card.instructionsMode === 'text' ? 'on' : ''}
@@ -157,8 +155,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                     >
                       JSON
                     </button>
-                  </SegmentedControl>
-                )}
+                </SegmentedControl>
               </div>
               {card.instructionsMode === 'json' ? (
                 <div className="question-instructions-json">
@@ -226,7 +223,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                             updateCard(card.id, c => ({
                               ...c,
                               choiceOptions: c.choiceOptions.map(o =>
-                                o.id === opt.id ? { ...o, description: e.target.value } : o
+                                o.id === opt.id ? { ...o, description: e.target.value, nullDescription: false } : o
                               ),
                             }))
                           }
@@ -378,7 +375,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                     aria-label={`Question ${index + 1} yes description`}
                     placeholder="What counts as Yes (optional)"
                     value={card.yesMeans}
-                    onChange={e => updateCard(card.id, { yesMeans: e.target.value })}
+                    onChange={e => updateCard(card.id, { yesMeans: e.target.value, yesPresent: true })}
                   />
                 </div>
                 <div className="noul-row">
@@ -387,19 +384,19 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                     aria-label={`Question ${index + 1} no description`}
                     placeholder="What counts as No (optional)"
                     value={card.noMeans}
-                    onChange={e => updateCard(card.id, { noMeans: e.target.value })}
+                    onChange={e => updateCard(card.id, { noMeans: e.target.value, noPresent: true })}
                   />
                 </div>
               </div>
             )}
 
-            <Reveal open={!!firstCardIssue}>
-              {firstCardIssue && (
-                <p className="question-card-issue">
+            <Reveal open={cardIssues.length > 0}>
+              {cardIssues.map((issue, issueIndex) => (
+                <p className="question-card-issue" key={issueIndex}>
                   <AlertCircle size={14}/>
-                  <span>{firstCardIssue}</span>
+                  <span>{issue.message}</span>
                 </p>
-              )}
+              ))}
             </Reveal>
           </div>
         );
