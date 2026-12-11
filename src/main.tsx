@@ -9,6 +9,7 @@ import { MemoryWarningDialog, type CrowdedWarning } from './MemoryWarningDialog'
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { listen } from '@tauri-apps/api/event';
 import { Toggle } from './Toggle';
 import { ModelDetails, type MemoryUse } from './ModelDetails';
@@ -315,6 +316,20 @@ function App() {
     window.addEventListener('drop', stay);
     return () => { window.removeEventListener('dragover', stay); window.removeEventListener('drop', stay); };
   }, []);
+  // External links open in the system browser; the webview itself cannot navigate to them.
+  useEffect(() => {
+    if (!desktop) return;
+    const open = (event: MouseEvent) => {
+      const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') ?? '';
+      if (!/^(https?|mailto):/i.test(href)) return;
+      event.preventDefault();
+      void openUrl(href).catch(e => setNotice({ text: errorText(e), error: true }));
+    };
+    document.addEventListener('click', open);
+    return () => document.removeEventListener('click', open);
+  }, [desktop]);
   useEffect(() => {
     if (!detailsOpen || !desktop || !pageVisible) return;
     let live = true;
