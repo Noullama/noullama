@@ -233,7 +233,7 @@ Every exception has `.message` (the app's own wording) and `.status` (the HTTP s
 
 ## Tested with
 
-Noullama 0.5.5.
+Noullama 0.6.1
 
 ## License
 
