@@ -19,6 +19,7 @@ export function SelectionIndicator({ selected, offsetY = 0, dragging = false, fo
   const active = useRef<HTMLElement | null>(null);
   const painted = useRef<Geometry | null>(null);
   const motion = useRef<Animation | null>(null);
+  const motionStart = useRef<{ transform: string; width: string; height: string } | null>(null);
 
   useLayoutEffect(() => {
     const layer = indicator.current!;
@@ -92,16 +93,15 @@ export function SelectionIndicator({ selected, offsetY = 0, dragging = false, fo
         width: target.width + 'px',
         height: target.height + 'px',
       };
-      const glide = followLayout && previous && (changed || motion.current) && !reduce;
-      const time = glide ? style.getPropertyValue('--motion-selection').trim() : '0ms';
-      const duration = parseFloat(time) * (time.endsWith('ms') ? 1 : 1000);
-      const easing = glide ? style.getPropertyValue('--ease-selection').trim() : '';
-      motion.current?.cancel();
-      motion.current = null;
-      container.removeAttribute('data-indicator-moving');
-      Object.assign(layer.style, finish);
+      const glide = followLayout && previous && changed && !reduce;
       painted.current = target;
       if (glide) {
+        const time = style.getPropertyValue('--motion-selection').trim();
+        const duration = parseFloat(time) * (time.endsWith('ms') ? 1 : 1000);
+        const easing = style.getPropertyValue('--ease-selection').trim();
+        motion.current?.cancel();
+        motionStart.current = start;
+        Object.assign(layer.style, finish);
         const animation = layer.animate([start, finish], { duration, easing, fill: 'both' });
         animation.startTime = document.timeline.currentTime;
         motion.current = animation;
@@ -110,8 +110,21 @@ export function SelectionIndicator({ selected, offsetY = 0, dragging = false, fo
           if (motion.current !== animation) return;
           animation.cancel();
           motion.current = null;
+          motionStart.current = null;
           container.removeAttribute('data-indicator-moving');
         };
+      } else if (motion.current && motionStart.current && !reduce) {
+        // ResizeObserver fired while the checkmark inside the button was still expanding:
+        // update the running animation's destination in place from the original start frame.
+        Object.assign(layer.style, finish);
+        const effect = motion.current.effect as KeyframeEffect | null;
+        effect?.setKeyframes([motionStart.current, finish]);
+      } else {
+        motion.current?.cancel();
+        motion.current = null;
+        motionStart.current = null;
+        container.removeAttribute('data-indicator-moving');
+        Object.assign(layer.style, finish);
       }
       if (!container.hasAttribute('data-indicator-ready')) container.setAttribute('data-indicator-ready', '');
     };

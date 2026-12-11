@@ -80,6 +80,7 @@ fn main() {
             runtime::decide,
             runtime::model_memory,
             runtime::set_model_aliases,
+            runtime::set_model_decision_mode,
             runtime::unload_model,
             library::save_library,
             library::reload_library,

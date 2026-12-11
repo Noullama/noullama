@@ -128,3 +128,55 @@ test('a load that is checking sha256 says so, with progress', () => {
   assert.equal(modelStatus('/models/m.gguf', loading).label, 'Checking sha256… 25%');
   assert.equal(modelStatus('/models/m.gguf', { ...loading, verifying:null }).label, 'Loading');
 });
+
+test('easy questions builder round-trips every built-in preset and validates duplicates', async () => {
+  const { parseQuestionsJson, serializeQuestionCards, validateQuestionCards, createQuestionCard } = await import('./questions.ts');
+  for (const preset of presets) {
+    const json = JSON.stringify(preset.questions, null, 2);
+    const cards = parseQuestionsJson(json);
+    assert.deepEqual(validateQuestionCards(cards), []);
+    assert.deepEqual(serializeQuestionCards(cards), preset.questions);
+  }
+  const q1 = createQuestionCard([]);
+  const q2 = { ...createQuestionCard([q1.name]), name: q1.name };
+  const dupIssues = validateQuestionCards([q1, q2]);
+  assert.equal(dupIssues.length, 1);
+  assert.match(dupIssues[0].message, /Duplicate question name/);
+  assert.equal(dupIssues[0].blockingSerialize, true);
+  assert.throws(() => parseQuestionsJson('{broken'), /Questions JSON is invalid/);
+});
+
+test('unsupported questions are preserved verbatim instead of being fabricated', async () => {
+  const { parseQuestionsJson, serializeQuestionCards, validateQuestionCards } = await import('./questions.ts');
+  const questions = {
+    rank: { type: 'rank', instructions: 'Rank these', criteria: { a: 'x' } },
+    text: 'hello',
+    nothing: null,
+    badChoiceList: { type: 'choice', instructions: 'Pick', criteria: ['a', 'b'] },
+    badChoiceValue: { type: 'choice', instructions: 'Pick', criteria: { a: 1, b: null } },
+    badScore: { type: 'score', instructions: 'Rate', criteria: ['low', 2] },
+    badNoulTrue: { type: 'noul', instructions: '?', criteria: { true: 42, false: 'no' } },
+    badNoulExtra: { type: 'noul', instructions: '?', criteria: { true: 'yes', maybe: 'gradually' } },
+    good: { type: 'choice', instructions: 'Pick', criteria: { a: 'A', b: null } },
+  };
+  const cards = parseQuestionsJson(JSON.stringify(questions));
+  assert.deepEqual(serializeQuestionCards(cards), questions);
+  assert.match(cards.find(c => c.name === 'rank')!.unsupportedReason!, /Unknown type "rank"/);
+  assert.match(cards.find(c => c.name === 'text')!.unsupportedReason!, /Not a question object/);
+  assert.equal(cards.find(c => c.name === 'nothing')!.raw, null);
+  assert.equal(cards.find(c => c.name === 'good')!.raw, undefined);
+  // Preserved entries carry no validation issues of their own.
+  assert.deepEqual(validateQuestionCards(cards), []);
+  // Editing a supported card leaves every preserved entry deep-equal.
+  const edited = cards.map(c => c.name === 'good' ? { ...c, instructionsText: 'Pick one' } : c);
+  const out = serializeQuestionCards(edited);
+  for (const name of ['rank', 'text', 'nothing', 'badChoiceList', 'badChoiceValue', 'badScore', 'badNoulTrue', 'badNoulExtra']) {
+    assert.deepEqual(out[name], questions[name as keyof typeof questions], name);
+  }
+  assert.equal((out.good as { instructions: string }).instructions, 'Pick one');
+  // A preserved name still counts for duplicates, and an empty key survives.
+  const dup = cards.map(c => c.name === 'good' ? { ...c, name: 'rank' } : c);
+  assert.ok(validateQuestionCards(dup).some(i => i.blockingSerialize && /Duplicate question name "rank"/.test(i.message)));
+  const emptyKey = parseQuestionsJson(JSON.stringify({ '': 'x', good: questions.good }));
+  assert.deepEqual(serializeQuestionCards(emptyKey), { '': 'x', good: questions.good });
+});

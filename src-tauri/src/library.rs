@@ -33,6 +33,9 @@ const HEADER: &str = "\
 #   mmproj   Absolute path to the model's multimodal projector. Empty:
 #            Noullama looks for one in the model's folder.
 #   mtp_sha256, mmproj_sha256  Checksums of those files.
+#   decision_mode  How decisions are read for this model: auto, native
+#            (Built-in) or winnow (Non-native model). Empty: the general
+#            Decision mode setting in Noullama's Loading tab.
 ";
 const VERSION: u32 = 2;
 
@@ -48,6 +51,10 @@ pub struct Entry {
     pub mtp_sha256: String,
     pub mmproj: String,
     pub mmproj_sha256: String,
+    // How decisions are read for this model: "auto", "native" or "winnow";
+    // empty falls back to the general `decision_mode` setting.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub decision_mode: String,
 }
 
 /// One of the files an entry names, each with its own sha256.
@@ -284,6 +291,10 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
             }
         };
         let sha256 = sum(&raw.sha256, "sha256")?;
+        let decision_mode = raw.decision_mode.trim().to_lowercase();
+        if !["", "auto", "native", "winnow"].contains(&decision_mode.as_str()) {
+            return Err(format!("{label}: decision_mode must be auto, native or winnow, or empty."));
+        }
         let (mtp, mtp_sha256) = (companion(&raw.mtp, "mtp")?, sum(&raw.mtp_sha256, "mtp_sha256")?);
         let (mmproj, mmproj_sha256) = (companion(&raw.mmproj, "mmproj")?, sum(&raw.mmproj_sha256, "mmproj_sha256")?);
         let aliases: Vec<String> = normalize_aliases(&raw.aliases).map_err(|e| format!("{label}: {e}"))?.into_iter().filter(|a| *a != name).collect();
@@ -296,7 +307,7 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
                 });
             }
         }
-        out.push(Entry { name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256 });
+        out.push(Entry { name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode });
     }
     Ok(out)
 }
@@ -566,6 +577,38 @@ pub async fn set_aliases(state: &AppState, path: &str, aliases: Vec<String>) -> 
     })
     .await?;
     Ok(saved)
+}
+
+/// The decision mode saved for `path` in models.yml, or `fallback` (the
+/// general setting) when the model has no entry of its own.
+pub async fn decision_mode_for(state: &AppState, path: &str, fallback: &str) -> String {
+    refresh(state).await;
+    let library = state.library.lock().await;
+    library
+        .entry(path)
+        .filter(|entry| !entry.decision_mode.is_empty())
+        .map(|entry| entry.decision_mode.clone())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Saves the decision mode for the model file at `path` in models.yml,
+/// creating its entry like `set_aliases` does when it has none.
+pub async fn set_decision_mode(state: &AppState, path: &str, mode: &str) -> Result<(), String> {
+    let mode = mode.trim().to_lowercase();
+    if !["auto", "native", "winnow"].contains(&mode.as_str()) {
+        return Err("Decision mode must be Auto, Built-in or Non-native model.".into());
+    }
+    let path = path.to_owned();
+    let _guard = state.lifecycle.lock().await;
+    let owners = crate::runtime::instance_alias_owners(state).await;
+    update(state, Change::Edit, |entries| {
+        if entries.iter().all(|entry| entry.path != path) {
+            entries.push(new_entry(&path, &taken_with(entries, &owners)));
+        }
+        entries.iter_mut().find(|entry| entry.path == path).expect("entry exists").decision_mode = mode;
+        Ok(())
+    })
+    .await
 }
 
 /// Records the sha256 of one of the files of the entry for `model`.
@@ -1000,6 +1043,22 @@ mod tests {
 
     fn entry(name: &str, path: &str) -> Entry {
         Entry { name: name.into(), path: path.into(), ..Entry::default() }
+    }
+
+    #[test]
+    fn decision_mode_round_trips_through_models_yml() {
+        let model = Entry { decision_mode: "winnow".into(), ..entry("m", "/m/a.gguf") };
+        let text = render(&[model]).unwrap();
+        assert!(text.contains("\n  decision_mode: winnow"), "{text}");
+        assert_eq!(parse(&text).unwrap()[0].decision_mode, "winnow");
+        // Empty modes are omitted from the file and read back as empty.
+        let plain = render(&[entry("m", "/m/a.gguf")]).unwrap();
+        assert!(!plain.contains("\n  decision_mode:"), "{plain}");
+        assert_eq!(parse(&plain).unwrap()[0].decision_mode, "");
+        assert_eq!(
+            validate(&[Entry { decision_mode: "sideways".into(), ..entry("m", "/m/a.gguf") }]).unwrap_err(),
+            "m: decision_mode must be auto, native or winnow, or empty."
+        );
     }
 
     #[test]

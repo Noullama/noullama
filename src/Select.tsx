@@ -20,7 +20,17 @@ export function Select({ value, options, onChange, disabled, busy = false, label
     window.addEventListener('pointerdown', close);
     return () => window.removeEventListener('pointerdown', close);
   }, [open, busy]);
-  useEffect(() => { if (open) list.current?.children[active]?.scrollIntoView({ block: 'nearest' }); }, [open, active]);
+  // Keep the active option visible by scrolling the list itself only;
+  // scrollIntoView would also scroll the rail and page around it.
+  useEffect(() => {
+    if (!open) return;
+    const listEl = list.current;
+    const item = listEl?.children[active] as HTMLElement | undefined;
+    if (!listEl || !item) return;
+    const viewTop = listEl.scrollTop;
+    if (item.offsetTop < viewTop) listEl.scrollTop = item.offsetTop - 6;
+    else if (item.offsetTop + item.offsetHeight > viewTop + listEl.clientHeight) listEl.scrollTop = item.offsetTop + item.offsetHeight - listEl.clientHeight + 6;
+  }, [open, active]);
 
   function show() { setActive(Math.max(0, options.findIndex(option => option.value === value))); setOpen(true); }
   function choose(index: number) { const option = options[index]; if (option && !busy && !disabled) onChange(option.value); setOpen(false); }
@@ -63,6 +73,7 @@ export function ComboInput({ value, options, onChange, label, placeholder, maxLe
   // Opening shows every option; typing narrows the list to what matches.
   const [typed, setTyped] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLUListElement>(null);
   const id = useId();
   const needle = typed ? value.trim().toLowerCase() : '';
   const shown: string[] = [];
@@ -82,6 +93,16 @@ export function ComboInput({ value, options, onChange, label, placeholder, maxLe
     window.addEventListener('pointerdown', close);
     return () => window.removeEventListener('pointerdown', close);
   }, [open]);
+  // Keep the active suggestion visible by scrolling the list itself only.
+  useEffect(() => {
+    if (!open || active < 0) return;
+    const listEl = list.current;
+    const item = listEl?.children[active] as HTMLElement | undefined;
+    if (!listEl || !item) return;
+    const viewTop = listEl.scrollTop;
+    if (item.offsetTop < viewTop) listEl.scrollTop = item.offsetTop - 6;
+    else if (item.offsetTop + item.offsetHeight > viewTop + listEl.clientHeight) listEl.scrollTop = item.offsetTop + item.offsetHeight - listEl.clientHeight + 6;
+  }, [open, active]);
   function choose(option: string | undefined) { if (option !== undefined) onChange(option); setOpen(false); setActive(-1); }
   function onKeyDown(event: React.KeyboardEvent) {
     if (event.key === 'ArrowDown') { event.preventDefault(); if (!open) { show(); setActive(0); } else setActive(i => Math.min(shown.length - 1, i + 1)); }
@@ -92,7 +113,7 @@ export function ComboInput({ value, options, onChange, label, placeholder, maxLe
   return <div className={`combo ${className ?? ''}`} ref={root}>
     <input role="combobox" aria-label={label} aria-autocomplete="list" aria-expanded={open && shown.length > 0} aria-controls={id} aria-activedescendant={open && active >= 0 && active < shown.length ? `${id}-${active}` : undefined}
       placeholder={placeholder} maxLength={maxLength} spellCheck={false} autoComplete="off" value={value} onFocus={show} onClick={() => { if (!open) show(); }} onChange={event => { onChange(event.target.value); setTyped(true); setOpen(true); setActive(-1); }} onKeyDown={onKeyDown}/>
-    {open && shown.length > 0 && <ul className="select-menu" role="listbox" id={id} aria-label={label}>
+    {open && shown.length > 0 && <ul className="select-menu" role="listbox" id={id} ref={list} aria-label={label}>
       {shown.map((option, index) => <li key={option} id={`${id}-${index}`} role="option" aria-selected={index === active} data-current={option === value || undefined} className={index === active ? 'active' : ''} title={option} onPointerEnter={() => setActive(index)} onPointerDown={event => { event.preventDefault(); choose(option); }}>
         <span><bdi dir="ltr">{option}</bdi></span>
         {option === value && <Check className="select-check" size={15} weight="bold" aria-hidden="true"/>}

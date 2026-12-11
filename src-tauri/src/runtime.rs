@@ -1556,6 +1556,14 @@ pub async fn set_aliases(state: &AppState, path: String, aliases: Vec<String>) -
     crate::library::set_aliases(state, &path, aliases).await
 }
 
+#[tauri::command]
+pub async fn set_model_decision_mode(path: String, mode: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Choose a model file first.".into());
+    }
+    crate::library::set_decision_mode(state.inner(), &path, &mode).await
+}
+
 /// The one way settings change. It holds the lifecycle lock from reading the
 /// saved settings, through `change` and the write of settings.json, to
 /// replacing them in memory, so two changes close together both apply
@@ -1677,6 +1685,9 @@ pub async fn load_model_in(state: &AppState, slot: Option<u32>) -> Result<String
 }
 
 async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Option<&str>) -> Result<String, String> {
+    if state.runtimes.update_progress.lock().await.active {
+        return Err("Updating llama.cpp — this should be fast. Loading is paused until the download finishes. You can turn off automatic updates in Runtime settings.".into());
+    }
     let selected = state.settings.lock().await.model_path.clone();
     if Path::new(&selected).is_file() {
         crate::library::ensure(state, &[selected]).await;
@@ -1686,6 +1697,11 @@ async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Opti
     let listed_with = state.settings.lock().await.clone();
     let mut listed = crate::devices::listed_for(state, &listed_with).await;
     let _guard = state.lifecycle.lock().await;
+    // Rechecked under the lifecycle lock: an update may have claimed its
+    // download while the device listing above ran without it.
+    if state.runtimes.update_progress.lock().await.active {
+        return Err("Updating llama.cpp — this should be fast. Loading is paused until the download finishes. You can turn off automatic updates in Runtime settings.".into());
+    }
     if state.app.exiting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Noullama is shutting down.".into());
     }
@@ -1744,6 +1760,10 @@ async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Opti
     let others: Vec<_> = loaded.iter().filter(|instance| Some(instance.id.as_str()) != replace).cloned().collect();
     let preferred_slot = replacement.map(|instance| instance.slot).or(slot);
     let (slot, label) = slot_and_label(&others, &settings.model_path, preferred_slot);
+    // The instance's settings carry the decision mode saved for its file in
+    // models.yml (or the general setting), so its card, the reload
+    // comparison and the layout resolve all read the effective mode.
+    settings.decision_mode = crate::library::decision_mode_for(state, &settings.model_path, &settings.decision_mode).await;
     let session = RuntimeSession::new(&state.data_dir, port)?;
     let instance = Arc::new(new_instance(settings, slot, label, session, device, all_gpus));
     state.load_errors.lock().await.retain(|e| !(e.path == instance.path() && e.slot == instance.slot));

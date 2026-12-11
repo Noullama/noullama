@@ -18,7 +18,7 @@ import { HuggingFaceLogo } from './HuggingFaceLogo';
 import { ComboInput } from './Select';
 
 // One entry of models.yml, as the editor holds it.
-export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string };
+export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string; decision_mode?: string };
 export type Slot = 'model' | 'mtp' | 'mmproj';
 type FileStatus = { missing: boolean; hashing: boolean; mismatch: string | null };
 // As the backend reports it: the entry plus what it found about each file.
@@ -30,7 +30,7 @@ export type LibraryState = { entries: LibraryRow[]; error: string | null; revisi
 
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const stemOf = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.gguf$/i, '');
-const strip = ({ name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256 }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '' });
+const strip = ({ name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '', decision_mode: decision_mode ?? '' });
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '');
 const same = (a: LibraryEntry[], b: LibraryEntry[]) => JSON.stringify(a.map(strip)) === JSON.stringify(b.map(strip));
 
@@ -86,14 +86,14 @@ const LibraryCard = memo(function LibraryCard({
   pending: string | null; run: (name: string, task: () => Promise<void>) => Promise<void>;
 } & Pick<Props, 'onBrowse' | 'onRecordSha' | 'onError' | 'onOpenHub'>) {
       const account = entry.account || authorFromPath(entry.path);
-      return <section className="panel library-entry">
+      return <section className={`panel library-entry${row?.status.model.missing ? ' missing-model' : ''}`}>
         <div className="library-head">
           <AuthorLogo author={account || null} size={36}/>
           <input className="library-name" aria-label={`Name of ${stemOf(entry.path)}`} title="The model's API ID and display name; requests send it as model, exact case" value={entry.name} maxLength={64} onChange={e => edit(entry.id, { name: e.target.value })}/>
           <span className="library-chips">
             {loaded && <span className="chip success"><span className="status-dot green"/>Loaded</span>}
-            {row?.status.model.missing && <span className="chip warning" title="No file at this path. Fix the path, or remove the entry.">File missing</span>}
-            {(row?.status.mtp.missing || row?.status.mmproj.missing) && <span className="chip warning" title="A head or projector listed for this model is missing. Fix its path, or clear it to look in the model's folder.">Companion missing</span>}
+            {row?.status.model.missing && <span className="chip missing" title="No file at this path. Fix the path, or remove the entry."><span className="status-dot red"/>File missing</span>}
+            {(row?.status.mtp.missing || row?.status.mmproj.missing) && <span className="chip companion-missing" title="A head or projector listed for this model is missing. Fix its path, or clear it to look in the model's folder."><span className="status-dot amber"/>Companion missing</span>}
             {row && Object.values(row.status).some(s => s.hashing) && <span className="chip"><RefreshCw className="spin" size={12}/>Checking sha256</span>}
             {row && Object.values(row.status).some(s => s.mismatch) && <span className="chip warning" title="A file no longer matches its recorded sha256">sha256 changed</span>}
           </span>
@@ -184,7 +184,7 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
     if (!path) return;
     if (draft.some(e => e.path === path)) { onError(`${stemOf(path)} is already in models.yml.`); return; }
     const id = ++nextId.current;
-    setDraft(entries => [...entries, { id, name: uniqueName(stemOf(path), entries), aliases: [], path, account: authorFromPath(path) ?? '', sha256: '', mtp: '', mtp_sha256: '', mmproj: '', mmproj_sha256: '' }]);
+    setDraft(entries => [...entries, { id, name: uniqueName(stemOf(path), entries), aliases: [], path, account: authorFromPath(path) ?? '', sha256: '', mtp: '', mtp_sha256: '', mmproj: '', mmproj_sha256: '', decision_mode: '' }]);
   }
   function discard() {
     if (!library) return;

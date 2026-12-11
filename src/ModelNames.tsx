@@ -65,21 +65,21 @@ export function ModelRouting({ loadedCount, anyReady, whenBusy, waitMs, routes, 
   return <section className="panel model-names">
     <div className="panel-heading"><span>Model routing</span><span className="muted normal-weight">Every request sends one of these names as "model"</span></div>
     <div className="model-names-body">
-      <p className="hint">{loadedCount === 0 ? 'Load a model to route requests to it. Several can be loaded at once; each answers to its name and aliases from Library.' : 'Each loaded model answers to the names on its card under Loaded, on the Loading tab.'}</p>
+      <p className="hint">{loadedCount === 0 ? 'Load one or more models; each answers to its name and aliases from Library.' : 'Each loaded model answers to the names on its card under Loaded, on the Loading tab.'}</p>
       <div className="route-group">
         <div className="route-model"><span className={`status-dot ${anyReady ? 'green' : ''}`}/><strong>Any free instance</strong><small>{anyReady ? 'Reaches a ready instance now' : 'Answers 503 until an instance is ready'}</small></div>
         <div className="model-name-list"><Name value={ANY_AVAILABLE} note="Any model" onError={onError}/></div>
-        <small>Sends the request to whichever ready instance, of any model, is not running a request; the one idle longest goes first. When every instance is busy it {whenBusy === 'wait' ? `waits up to ${waitText(waitMs)} for the first to finish` : 'gets 503'} (When every instance is busy, in Settings). Each instance keeps its own Keep context history.</small>
+        <small>Goes to the ready instance idle longest; if every instance is busy it {whenBusy === 'wait' ? `waits up to ${waitText(waitMs)} for the first to finish` : 'gets 503'} (Settings). Each instance keeps its own Keep context.</small>
       </div>
       <Reveal open={unloaded.length > 0}>{unloaded.length > 0 && <div className="route-group">
         <div className="route-model"><span className="status-dot"/><strong>Not loaded</strong><small>These names answer 503 until their model is loaded</small></div>
         <div className="model-name-list">{unloaded.map(route => <Name key={`${route.path}:${route.name}`} value={route.name} note={route.kind === 'name' ? 'Name' : `Alias of ${unloaded.find(r => r.path === route.path && r.kind === 'name')?.name ?? stemOf(route.path)}`} disabled={disabled} onRemove={route.kind === 'alias' ? () => void onSave(route.path, aliasesFor(route.path).filter(other => other !== route.name)).catch(e => onError(errorText(e))) : undefined} onError={onError}/>)}</div>
       </div>}</Reveal>
       <Reveal open={withoutFirst.length > 0}>{withoutFirst.length > 0 && <div className="route-group">
-        <div className="route-model"><span className="status-dot amber"/><strong>Instance 1 not loaded</strong><small>These plain names answer 503 while other instances of their file are loaded. Fall through to another instance in Settings sends them to the lowest-numbered one.</small></div>
+        <div className="route-model"><span className="status-dot amber"/><strong>Instance 1 not loaded</strong><small>Plain names get 503 while only other instances are loaded; Settings can fall them through to the lowest-numbered instance.</small></div>
         <div className="model-name-list">{withoutFirst.map(route => <Name key={`${route.path}:${route.name}`} value={route.name} note={route.kind === 'name' ? 'Name' : 'Alias'} onError={onError}/>)}</div>
       </div>}</Reveal>
-      <small>"model" is required and case-sensitive: send a name exactly as shown. A request without one gets 400; an unknown name gets 404. Names and aliases live in models.yml (Library); each belongs to one model file. A second instance of a file answers to the same names with its suffix, such as -i-2. /v1/models lists the names that reach a ready model; responses echo the name you sent.</small>
+      <small>"model" is required and case-sensitive (missing: 400; unknown: 404). Names live in models.yml (Library), one file each; a second instance adds a suffix like -i-2. /v1/models lists the names that reach a ready model; responses echo the name sent.</small>
     </div>
   </section>;
 }

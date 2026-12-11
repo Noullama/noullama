@@ -17,7 +17,7 @@ const colors = HighlightStyle.define([
 ]);
 const theme = EditorView.theme({
   '&': { backgroundColor: 'var(--well)', color: 'var(--text-secondary)', height: '100%', fontSize: '13px' },
-  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.7', overflow: 'auto', overscrollBehavior: 'contain' },
+  '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.7', overflow: 'auto' },
   '.cm-content': { padding: '12px 0', caretColor: 'var(--text)' },
   '.cm-line': { padding: '0 12px' },
   '.cm-gutters': { backgroundColor: 'var(--well)', color: 'var(--faint)', borderRight: '0' },

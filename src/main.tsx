@@ -53,6 +53,8 @@ import { PlugsIcon as Unplug } from '@phosphor-icons/react/dist/icons/Plugs';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 import { ArrowCircleUpIcon as CircleArrowUp } from '@phosphor-icons/react/dist/icons/ArrowCircleUp';
 import { buildRequest, convertState, presets } from './presets';
+import { EasyQuestions, CleanPlus } from './EasyQuestions';
+import { createQuestionCard, parseQuestionsJson, serializeQuestionCards, validateQuestionCards, type QuestionCard } from './questions';
 import { QuitDialog } from './QuitDialog';
 import { DeletePresetDialog } from './DeletePresetDialog';
 import { CopyButton } from './CopyButton';
@@ -114,7 +116,7 @@ const defaultSettings: Settings = { runtime_path: '', model_path: '', mmproj_pat
 // tab's load panel (settings a load uses) and the Runtime tab (build and ports).
 // keep_context is the default a new instance starts with; loaded instances
 // have their own switch, so it is not compared for Reload.
-const LOAD_FIELDS = ['model_path', 'mmproj_path', 'mtp', 'mtp_path', 'decision_mode', 'context_size', 'gpu_layers', 'device', 'split_mode', 'tensor_split', 'keep_context'] as const;
+const LOAD_FIELDS = ['model_path', 'mmproj_path', 'mtp', 'mtp_path', 'context_size', 'gpu_layers', 'device', 'split_mode', 'tensor_split', 'keep_context'] as const;
 // Decision mode: stored value, UI label, hint under the segmented control.
 const DECISION_MODES = [
   ['auto', 'Auto', 'Recommended. Picks Non-native model or Built-in for each model file, so you usually don\'t need to change it.'],
@@ -183,6 +185,9 @@ function App() {
   // Unsaved edits on the Runtime tab, and in the Loading tab's load panel.
   const [runtimeFormDirty, setRuntimeFormDirty] = useState(false);
   const [loadDirty, setLoadDirty] = useState(false);
+  // Unsaved Decision mode choice, keyed by the model it was chosen for: it is
+  // saved into that model's models.yml entry by Save settings / a load.
+  const [decisionModeDraft, setDecisionModeDraft] = useState<Record<string, string>>({});
   const [savingGroup, setSavingGroup] = useState(false);
   // The load panel's fit badge for its current values: the fit and how many
   // loaded instances it sets memory aside for, or why there is none.
@@ -207,6 +212,8 @@ function App() {
   // Downloads whose request is still being checked, by repo/file id.
   const [preparing, setPreparing] = useState<string[]>([]);
   const [questions, setQuestions] = useState(pretty(presets[0].questions));
+  const [questionsMode, setQuestionsMode] = useState<'easy' | 'json'>('easy');
+  const [questionCards, setQuestionCards] = useState<QuestionCard[]>(() => parseQuestionsJson(pretty(presets[0].questions)));
   const [stateDraft] = useState(() => new PlaygroundValue(presets[0].state));
   const setContent = stateDraft.set;
   const [stateMode, setStateMode] = useState<'text' | 'json'>('text');
@@ -223,6 +230,29 @@ function App() {
   const setResult = decisionResult.set;
   const [elapsed, setElapsed] = useState(0);
   const [resultTab, setResultTab] = useState('decisions');
+  // The Yes/No result view sticks for the session (in memory and
+  // sessionStorage, so webview reloads keep it) but never across launches.
+  const [noulView, setNoulView] = useState<'yes' | 'no'>(() => {
+    try { return sessionStorage.getItem('noullama.noulView') === 'no' ? 'no' : 'yes'; } catch { return 'yes'; }
+  });
+  useEffect(() => {
+    try { sessionStorage.setItem('noullama.noulView', noulView); } catch { /* storage unavailable: memory only */ }
+  }, [noulView]);
+  const [resultCopyOpen, setResultCopyOpen] = useState(false);
+  useEffect(() => {
+    if (!resultCopyOpen) return;
+    const close = (event: PointerEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.result-copy')) setResultCopyOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setResultCopyOpen(false); };
+    window.addEventListener('pointerdown', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [resultCopyOpen]);
+  useEffect(() => { setResultCopyOpen(false); }, [tab]);
   const actionOwners = useRef(new PendingActions());
   const refreshRequests = useRef<Promise<void> | null>(null);
   const [pendingActions, setPendingActions] = useState<Set<string>>(new Set());
@@ -431,6 +461,7 @@ function App() {
     settingWrites.drafts[key] ?? snapshot?.settings[key] ?? fallback;
   const transport = shownSetting('download_transport', 'auto');
   const runtimeUpdate = snapshot?.runtime_update ?? null;
+  const runtimeUpdating = !!runtimeUpdate?.progress?.active;
   const runtimeUpdateLine = (() => {
     const progress = runtimeUpdate?.progress;
     if (progress?.active) return progress.total ? `${progress.message} ${Math.min(100, Math.round(progress.downloaded / progress.total * 100))}%` : progress.message;
@@ -480,7 +511,17 @@ function App() {
       });
     }
   }
-  function edit<K extends keyof Settings>(key: K, value: Settings[K]) { setSettings(s => ({ ...s, [key]: value })); if (isLoadField(key)) setLoadDirty(true); else setRuntimeFormDirty(true); }
+  function edit<K extends keyof Settings>(key: K, value: Settings[K]) {
+    // Decision mode lives on the model in models.yml, not in settings: the
+    // panel holds the choice as a draft for the selected file until saved.
+    if (key === 'decision_mode' && typeof value === 'string') {
+      if (!settings.model_path) { setNotice({ text: 'Select a model first.', error: true }); return; }
+      const path = settings.model_path;
+      setDecisionModeDraft(drafts => ({ ...drafts, [path]: value }));
+      return;
+    }
+    setSettings(s => ({ ...s, [key]: value })); if (isLoadField(key)) setLoadDirty(true); else setRuntimeFormDirty(true);
+  }
   const isProjector = (path: string) => basename(path).toLowerCase().includes('mmproj');
   const folder = (path: string) => path.replace(/[\\/][^\\/]*$/, '');
   // A projector or MTP head belongs to the model in the same folder; switching models drops one that does not.
@@ -499,7 +540,7 @@ function App() {
     readImages(files).then(added => {
       const total = [...images, ...added].reduce((sum, image) => sum + image.bytes, 0);
       if (total > MAX_TOTAL_BYTES) throw new Error('These images add up to more than 60 MB. Remove some or use smaller files.');
-      setImages(current => [...current, ...added]); setResult(null);
+      setImages(current => [...current, ...added]);
     }).catch(e => setNotice({ text: errorText(e), error: true }));
   }
   // Each save sends only its own group; the backend applies it over the
@@ -519,25 +560,108 @@ function App() {
       setSavingGroup(false);
     }
   }
-  const saveLoadSettings = () => saveGroup(LOAD_FIELDS);
+  const saveLoadSettings = async () => {
+    await saveGroup(LOAD_FIELDS);
+    // Each model's Decision mode choice is saved on its own file's models.yml
+    // entry; only a choice differing from the saved one writes.
+    const drafts = Object.entries(decisionModeDraft);
+    let wrote = false;
+    for (const [path, mode] of drafts) {
+      const savedMode = (snapshot?.library?.entries ?? []).find(entry => entry.path === path)?.decision_mode || savedSettings?.decision_mode || 'auto';
+      if (mode !== savedMode) {
+        await invoke('set_model_decision_mode', { path, mode });
+        wrote = true;
+      }
+    }
+    if (wrote) await refresh();
+    // Clear only the entries still holding the modes just saved: a choice
+    // made for any model while the save ran must survive it.
+    if (drafts.length) {
+      setDecisionModeDraft(current => {
+        let next = current;
+        for (const [path, mode] of drafts) {
+          if (next[path] === mode) {
+            if (next === current) next = { ...current };
+            delete next[path];
+          }
+        }
+        return next;
+      });
+    }
+  };
   const saveRuntimeSettings = () => saveGroup(RUNTIME_FIELDS);
   async function run() {
     await action('decide', async () => {
       const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: images.map(image => image.url) } : {}) };
       const start = performance.now();
       const response = await invoke<Result>('decide', { payload, model: activeInstance?.id ?? null });
-      setElapsed(performance.now() - start); setResult(response);
+      setElapsed(performance.now() - start); setResult(response); setResultCopyOpen(false);
     });
   }
   function selectPreset(id: string) {
     const saved = savedPresets.find(p => p.id === id);
-    if (saved) {
-      setPreset(saved.id); setQuestions(pretty(saved.questions)); setContent(saved.state); setStateMode(saved.state_mode); setPresetName(saved.name);
-    } else {
-      const p = presets.find(p => p.id === id)!;
-      setPreset(id); setQuestions(pretty(p.questions)); setContent(p.state); setStateMode('text'); setPresetName('');
+    // Parse before touching any state, so a malformed saved preset leaves
+    // the current preset, questions and cards untouched.
+    try {
+      if (saved) {
+        const qJson = pretty(saved.questions);
+        const cards = parseQuestionsJson(qJson);
+        setPreset(saved.id); setQuestions(qJson); setQuestionCards(cards); setContent(saved.state); setStateMode(saved.state_mode); setPresetName(saved.name);
+      } else {
+        const p = presets.find(p => p.id === id)!;
+        const qJson = pretty(p.questions);
+        const cards = parseQuestionsJson(qJson);
+        setPreset(id); setQuestions(qJson); setQuestionCards(cards); setContent(p.state); setStateMode('text'); setPresetName('');
+      }
+    } catch (e) {
+      setNotice({ text: errorText(e), error: true });
+      return;
     }
-    setStateMemory(null); setResult(null);
+    setStateMemory(null);
+  }
+  function updateEasyQuestions(next: QuestionCard[]) {
+    setQuestionCards(next);
+    const issues = validateQuestionCards(next);
+    if (!issues.some(i => i.blockingSerialize)) {
+      setQuestions(pretty(serializeQuestionCards(next)));
+    }
+  }
+  function addEasyQuestion() {
+    const card = createQuestionCard(questionCards.map(c => c.name.trim()));
+    updateEasyQuestions([...questionCards, card]);
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`question-card-${card.id}`);
+      if (!el) return;
+      const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const list = el.closest<HTMLElement>('.easy-questions');
+      if (list && list.scrollHeight > list.clientHeight + 1) {
+        const top = list.scrollTop + (el.getBoundingClientRect().top - list.getBoundingClientRect().top) - 10;
+        list.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' });
+      } else {
+        window.scrollTo({ top: window.scrollY + el.getBoundingClientRect().top - 16, behavior: smooth ? 'smooth' : 'auto' });
+      }
+    });
+  }
+  function switchQuestionsMode(next: 'easy' | 'json') {
+    if (questionsMode === next) return;
+    if (next === 'json') {
+      const issues = validateQuestionCards(questionCards);
+      const blocking = issues.find(i => i.blockingSerialize);
+      if (blocking) {
+        setNotice({ text: blocking.message, error: true });
+        return;
+      }
+      setQuestions(pretty(serializeQuestionCards(questionCards)));
+      setQuestionsMode('json');
+      return;
+    }
+    try {
+      const parsed = parseQuestionsJson(questions);
+      setQuestionCards(parsed);
+      setQuestionsMode('easy');
+    } catch (e) {
+      setNotice({ text: errorText(e), error: true });
+    }
   }
   async function saveCustom() {
     await action('preset', async () => {
@@ -687,6 +811,17 @@ function App() {
       setNotice({ text: 'Download directory saved. Existing files stay in place.', error: false });
     });
   }
+  function resultPlainText(current: Result): string {
+    return Object.entries(current.answers ?? {}).map(([name, answer]) => {
+      const headline = answer.choice ?? (answer.noul !== undefined
+        ? (noulView === 'yes' ? `${(answer.noul * 100).toFixed(1)}% yes` : `${((1 - answer.noul) * 100).toFixed(1)}% no`)
+        : answer.score?.toFixed(2) ?? '');
+      const confidence = answer.confidence !== undefined ? ` (${(answer.confidence * 100).toFixed(1)}% confidence)` : '';
+      const probs = Object.entries(answer.probabilities ?? (answer.noul !== undefined ? { yes: answer.noul, no: 1 - answer.noul } : {}))
+        .map(([key, value]) => `  ${key}: ${(value * 100).toFixed(1)}%`).join('\n');
+      return `${name}: ${headline}${confidence}${probs ? `\n${probs}` : ''}`;
+    }).join('\n');
+  }
   async function copy(value: string, id: string) {
     try { await navigator.clipboard.writeText(value); setCopied(id); setTimeout(() => setCopied(''), 1800); }
     catch (e) { setNotice({ text: `Could not copy: ${errorText(e)}`, error: true }); }
@@ -727,9 +862,21 @@ function App() {
   const deviceListed = deviceList?.key === deviceKey ? deviceList.devices : [];
   const device = deviceChoice(settings.device, deviceList?.key === deviceKey ? deviceList.devices : null);
   const saved = savedSettings ?? defaultSettings;
+  // The decision mode the panel shows: the unsaved choice for this file, else
+  // the mode saved on its models.yml entry, else the general setting.
+  const savedDecisionMode = (snapshot?.library?.entries ?? []).find(entry => entry.path === settings.model_path)?.decision_mode || saved.decision_mode;
+  const effectiveDecisionMode = decisionModeDraft[settings.model_path] ?? savedDecisionMode;
+  // A pending choice counts against its own model's saved mode, whichever
+  // model is selected now; switching models alone never makes the panel dirty
+  // (the selection itself is saved opportunistically by Save and by loads).
+  const decisionModeDirty = Object.entries(decisionModeDraft).some(([path, mode]) => mode !== ((snapshot?.library?.entries ?? []).find(entry => entry.path === path)?.decision_mode || saved.decision_mode));
+  const loadPanelDirty = decisionModeDirty || (savedSettings
+    ? LOAD_FIELDS.some(key => key !== 'model_path' && settings[key] !== savedSettings[key])
+    : loadDirty);
   const savedCpuRuntime = saved.cpu_runtime_path.trim() ? saved.cpu_runtime_path : !settings.device.trim() ? saved.runtime_path : '';
   const differsFrom = (instance: Instance) => instance.path === settings.model_path && (
-    (['mmproj_path', 'mtp', 'mtp_path', 'decision_mode', 'context_size'] as const).some(key => settings[key] !== instance.settings[key])
+    (['mmproj_path', 'mtp', 'mtp_path', 'context_size'] as const).some(key => settings[key] !== instance.settings[key])
+    || effectiveDecisionMode !== instance.settings.decision_mode
     || (instance.settings.device !== CPU_DEVICE && settings.gpu_layers !== instance.settings.gpu_layers)
     || (device.effective !== null && device.effective !== instance.settings.device)
     || (isSplit(instance.settings.device) && (settings.split_mode !== instance.settings.split_mode || settings.tensor_split.trim() !== instance.settings.tensor_split.trim()))
@@ -808,10 +955,16 @@ function App() {
   const requireApiKey = shownSetting('require_api_key', false);
   const authHeader = requireApiKey ? ' -H "Authorization: Bearer $NOULLAMA_API_KEY"' : '';
   const pythonExample = tab === 'api' ? `import json\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${apiBase}", api_key="${requireApiKey ? "YOUR_API_KEY" : "local"}")\n\nrequest = {\n    "state": "I was charged twice. Please refund the duplicate.",\n    "questions": {\n        "refund": {\n            "type": "noul",\n            "instructions": "Is the customer requesting a refund?"\n        }\n    }\n}\n\nresponse = client.chat.completions.create(\n    model="${exampleModel}",\n    messages=[{"role": "user", "content": json.dumps(request)}],\n    stream=False,\n)\ndecision = json.loads(response.choices[0].message.content)\nprint(decision["answers"])` : '';
+  const easyQuestionIssues = useMemo(() => validateQuestionCards(questionCards), [questionCards]);
+  const easyCanSerialize = !easyQuestionIssues.some(i => i.blockingSerialize);
   const questionValidation = useMemo(() => {
+    if (questionsMode === 'easy') {
+      const firstIssue = easyQuestionIssues[0]?.message ?? '';
+      return { count: questionCards.length, error: firstIssue };
+    }
     try { return { count: Object.keys(buildRequest(questions, '', 'text').questions as object).length, error: '' }; }
     catch (e) { return { count: 0, error: errorText(e) }; }
-  }, [questions]);
+  }, [questionsMode, easyQuestionIssues, questionCards.length, questions]);
   const questionError = questionValidation.error;
   const requestJson = useMemo(() => {
     if (tab !== 'api') return '';
@@ -900,25 +1053,23 @@ function App() {
             <PlaygroundSubscriber store={stateDraft}>{content => {
               const jsonError = validateDraft(content);
               return <>
-            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { setContent(value); setResult(null); }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); setResult(null); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onRemove={index => { setImages(current => current.filter((_, i) => i !== index)); setResult(null); }}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setImages([]); setResult(null); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
+            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { setContent(value); }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onRemove={index => { setImages(current => current.filter((_, i) => i !== index)); }}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setImages([]); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
             <Reveal open={jsonError || !ready} swapKey={String(!!jsonError)}>{(jsonError || !ready) && <p className="run-hint">{jsonError ? <span className="invalid">{jsonError}</span> : 'Load a model to run a decision.'}</p>}</Reveal>
               </>;
             }}</PlaygroundSubscriber>
             <PlaygroundSubscriber store={decisionResult}>{result =>
-            <section className="panel results-panel"><div className="panel-heading"><span><Activity size={16}/> Result {result && <span className="chip success">Complete</span>}</span><div className="heading-actions">{result && <span className="timing">{elapsed.toFixed(1)} ms</span>}<SegmentedControl label="Result format"><button className={resultTab === 'decisions' ? 'on' : ''} aria-pressed={resultTab === 'decisions'} onClick={() => setResultTab('decisions')}>Decisions</button><button className={resultTab === 'json' ? 'on' : ''} aria-pressed={resultTab === 'json'} onClick={() => setResultTab('json')}>JSON</button></SegmentedControl>{result && <button className="icon-button" aria-label="Copy result" onClick={() => copy(pretty(result), 'result')}>{copied === 'result' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button>}</div></div><Reveal open swapKey={result ? resultTab : "empty"}>{!result ? <div className="empty-result"><Activity size={17}/><p>{ready ? 'Run a decision to view results.' : 'Results appear here after a run.'}</p></div> : resultTab === 'json' ? <div className="result-code"><JsonEditor label="Result JSON" value={pretty(result)} readOnly/></div> : <div className="decision-results">{Object.entries(result.answers ?? {}).map(([name, answer]) => <div className="answer" key={name}><div className="answer-heading"><span>{name}</span><strong>{answer.choice ?? (answer.noul !== undefined ? answer.noul >= 0.5 ? `${(answer.noul * 100).toFixed(1)}% yes` : `${((1 - answer.noul) * 100).toFixed(1)}% no` : answer.score?.toFixed(2))}</strong>{answer.confidence !== undefined && <small>{(answer.confidence * 100).toFixed(1)}% confidence</small>}</div>{Object.entries(answer.probabilities ?? (answer.noul !== undefined ? { yes: answer.noul, no: 1 - answer.noul } : {})).map(([key, value]) => <div className="probability" key={key}><span>{key}</span><div><i style={{ width: `${Math.max(0, Math.min(100, value * 100))}%` }}/></div><code>{(value * 100).toFixed(1)}%</code></div>)}</div>)}<div className="usage">{result.usage?.input_tokens.toLocaleString()} input tokens <span>/</span> {result.usage?.output_tokens ?? 0} generated tokens <span>/</span> {elapsed.toFixed(1)} ms round trip</div></div>}</Reveal></section>
+            <section className="panel results-panel"><div className="panel-heading"><span><Activity size={16}/> Result {result && <span className="chip success">Complete</span>}</span><div className="heading-actions">{result && <button type="button" className="timing timing-button" title="Copy run time" aria-label={`Copy run time, ${(elapsed / 1000).toFixed(3)}ms`} onClick={() => void copy(`${(elapsed / 1000).toFixed(3)}ms`, 'timing')}>{copied === 'timing' ? <Check size={12} weight="bold"/> : `${(elapsed / 1000).toFixed(3)}ms`}</button>}<SegmentedControl label="Result format"><button className={resultTab === 'decisions' ? 'on' : ''} aria-pressed={resultTab === 'decisions'} onClick={() => setResultTab('decisions')}>Decisions</button><button className={resultTab === 'json' ? 'on' : ''} aria-pressed={resultTab === 'json'} onClick={() => setResultTab('json')}>JSON</button></SegmentedControl>{resultTab === 'decisions' && <SegmentedControl label="Yes or no percentage"><button className={noulView === 'yes' ? 'on' : ''} aria-pressed={noulView === 'yes'} onClick={() => setNoulView('yes')}>Yes</button><button className={noulView === 'no' ? 'on' : ''} aria-pressed={noulView === 'no'} onClick={() => setNoulView('no')}>No</button></SegmentedControl>}{result && <span className="result-copy" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setResultCopyOpen(false); }}><button type="button" className="icon-button result-copy-button" aria-label="Copy result" aria-haspopup="menu" aria-expanded={resultCopyOpen} onClick={() => setResultCopyOpen(open => !open)}>{copied === 'result' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}<ChevronDown size={11}/></button>{resultCopyOpen && <span className="result-copy-menu" role="menu"><button type="button" role="menuitem" onClick={() => { setResultCopyOpen(false); void copy(pretty(result), 'result'); }}>Copy as JSON</button><button type="button" role="menuitem" onClick={() => { setResultCopyOpen(false); void copy(resultPlainText(result), 'result'); }}>Copy as plain text</button></span>}</span>}</div></div><Reveal open swapKey={result ? resultTab : "empty"}>{!result ? <div className="empty-result"><Activity size={17}/><p>{ready ? 'Run a decision to view results.' : 'Results appear here after a run.'}</p></div> : resultTab === 'json' ? <div className="result-code"><JsonEditor label="Result JSON" value={pretty(result)} readOnly/></div> : <div className="decision-results">{Object.entries(result.answers ?? {}).map(([name, answer]) => <div className="answer" key={name}><div className="answer-heading"><span>{name}</span><strong>{answer.choice ?? (answer.noul !== undefined ? (noulView === 'yes' ? `${(answer.noul * 100).toFixed(1)}% yes` : `${((1 - answer.noul) * 100).toFixed(1)}% no`) : answer.score?.toFixed(2))}</strong>{answer.confidence !== undefined && <small>{(answer.confidence * 100).toFixed(1)}% confidence</small>}</div>{Object.entries(answer.probabilities ?? (answer.noul !== undefined ? { yes: answer.noul, no: 1 - answer.noul } : {})).map(([key, value]) => <div className="probability" key={key}><span>{key}</span><div><i style={{ width: `${Math.max(0, Math.min(100, value * 100))}%` }}/></div><code>{(value * 100).toFixed(1)}%</code></div>)}</div>)}<div className="usage">{result.usage?.input_tokens.toLocaleString()} input tokens <span>/</span> {result.usage?.output_tokens ?? 0} generated tokens <span>/</span> {elapsed.toFixed(1)} ms round trip</div></div>}</Reveal></section>
             }</PlaygroundSubscriber>
           </div>
           <aside className="run-settings" aria-label="Run settings">
             <h2>Run settings</h2>
-            <div className="rail-section rail-model"><div className="rail-label">Model</div>{instances.length ? <Select label="Playground model" value={activeInstance?.id ?? ''} options={instances.map(i => ({ value: i.id, label: `${apiName(i)}${i.slot > 1 ? ` · instance ${i.slot}` : ''}${i.ready ? '' : ' (loading)'}` }))} onChange={setPlayModel}/> : <p className="rail-note">No model loaded. Load one in <button type="button" className="ghost inline" onClick={() => setTab('loading')}>Loading</button>.</p>}<Reveal open={activeInstance && exampleFor(activeInstance)} className="rail-note-reveal">{activeInstance && exampleFor(activeInstance) && <p className="rail-note">In the local API, send <code>"model": "{exampleFor(activeInstance)}"</code>.</p>}</Reveal></div>
-            <div className="rail-section"><div className="rail-label">Preset</div><div className="preset-chips">{presets.map((p, i) => { const Icon = icons[i]; return <button key={p.id} className={`preset-chip ${p.id === preset ? 'selected' : ''}`} aria-pressed={p.id === preset} title={p.subtitle} onClick={() => selectPreset(p.id)}><Icon size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.title}</button>; })}{savedPresets.map(p => <span className={`preset-chip saved ${p.id === preset ? 'selected' : ''}`} key={p.id}><button aria-pressed={p.id === preset} onClick={() => selectPreset(p.id)}><FileJson size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.name}</button><button className="icon-button small chip-remove" aria-label={`Delete preset ${p.name}`} title={`Delete ${p.name}`} {...busyButton(isBusy('preset'))} onClick={() => setPresetToDelete(p)}><X size={13}/></button></span>)}</div><Reveal open swapKey={preset}><p className="rail-note">{presets.find(p => p.id === preset)?.subtitle ?? (preset.startsWith('saved-') ? 'Custom preset' : 'Custom questions')}</p></Reveal></div>
-            <div className="rail-section"><KeepContext on={!!activeInstance && keepsContext(activeInstance)} entries={playContext.entries} lastFlushed={playContext.last_flushed} scope={instances.length > 1 && activeInstance ? `for ${apiName(activeInstance)}` : undefined} disabled={!desktop || !activeInstance} onToggle={on => { if (activeInstance) void toggleKeepContext(activeInstance.id, on); }} onClear={() => { if (activeInstance) void clearContext(activeInstance.id); }}/></div>
-            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions <span className="code-badge">JSON</span></span><div className="heading-actions"><button className="ghost" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button><button className="icon-button" aria-label="Copy questions" onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div><JsonEditor label="Questions JSON" value={questions} onChange={value => { setQuestions(value); setResult(null); }}/><div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/>{questionError ? 'Check JSON' : `${questionValidation.count} questions`}</span><span>choice, noul or score</span></div></section>
-            <form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} value={presetName} onChange={e => setPresetName(e.target.value)}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form>
-          </aside>
+            <div className="rail-top-grid"><div className="rail-section rail-model"><div className="rail-label">Model</div>{instances.length ? <Select label="Playground model" value={activeInstance?.id ?? ''} options={instances.map(i => ({ value: i.id, label: `${apiName(i)}${i.slot > 1 ? ` · instance ${i.slot}` : ''}${i.ready ? '' : ' (loading)'}` }))} onChange={setPlayModel}/> : <p className="rail-note">No model loaded. Load one in <button type="button" className="ghost inline" onClick={() => setTab('loading')}>Loading</button>.</p>}<Reveal open={activeInstance && exampleFor(activeInstance)} className="rail-note-reveal">{activeInstance && exampleFor(activeInstance) && <p className="rail-note">In the local API, send <code>"model": "{exampleFor(activeInstance)}"</code>.</p>}</Reveal></div>
+            <div className="rail-section"><KeepContext on={!!activeInstance && keepsContext(activeInstance)} entries={playContext.entries} lastFlushed={playContext.last_flushed} scope={instances.length > 1 && activeInstance ? `for ${apiName(activeInstance)}` : undefined} disabled={!desktop || !activeInstance} onToggle={on => { if (activeInstance) void toggleKeepContext(activeInstance.id, on); }} onClear={() => { if (activeInstance) void clearContext(activeInstance.id); }}/></div></div><div className="rail-section"><div className="rail-label">Preset</div><div className="preset-chips">{presets.map((p, i) => { const Icon = icons[i]; return <button key={p.id} className={`preset-chip ${p.id === preset ? 'selected' : ''}`} aria-pressed={p.id === preset} title={p.subtitle} onClick={() => selectPreset(p.id)}><Icon size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.title}</button>; })}{savedPresets.map(p => <span className={`preset-chip saved ${p.id === preset ? 'selected' : ''}`} key={p.id}><button aria-pressed={p.id === preset} onClick={() => selectPreset(p.id)}><FileJson size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.name}</button><button className="icon-button small chip-remove" aria-label={`Delete preset ${p.name}`} title={`Delete ${p.name}`} {...busyButton(isBusy('preset'))} onClick={() => setPresetToDelete(p)}><X size={13}/></button></span>)}</div><Reveal open swapKey={preset}><p className="rail-note">{presets.find(p => p.id === preset)?.subtitle ?? (preset.startsWith('saved-') ? 'Custom preset' : 'Custom questions')}</p></Reveal></div>
+            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions</span><div className="heading-actions"><SegmentedControl label="Questions format"><button type="button" className={questionsMode === 'easy' ? 'on' : ''} aria-pressed={questionsMode === 'easy'} onClick={() => switchQuestionsMode('easy')}>Easy</button><button type="button" className={questionsMode === 'json' ? 'on' : ''} aria-pressed={questionsMode === 'json'} onClick={() => switchQuestionsMode('json')}>JSON</button></SegmentedControl>{questionsMode === 'easy' ? <button type="button" className="ghost compact" onClick={addEasyQuestion}><CleanPlus size={14}/> Add</button> : <button type="button" className="ghost compact" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button>}<button type="button" className="icon-button" aria-label="Copy questions" disabled={questionsMode === 'easy' && (!easyCanSerialize || questionCards.length === 0)} onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div>{questionsMode === 'easy' ? <EasyQuestions cards={questionCards} issues={easyQuestionIssues} onChange={updateEasyQuestions} onAddQuestion={addEasyQuestion}/> : <JsonEditor label="Questions JSON" value={questions} onChange={value => { setQuestions(value); }}/>}<div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/>{questionError ? (questionsMode === 'easy' ? (questionCards.length === 0 ? 'Add a question' : 'Check questions') : 'Check JSON') : `${questionValidation.count} ${questionValidation.count === 1 ? 'question' : 'questions'}`}</span><form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} value={presetName} onChange={e => setPresetName(e.target.value)}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form></div></section>
+            </aside>
         </div>}
         {tab === 'models' && <>
-          {modelFiles.length > 0 && <><div className="section-heading"><h2>On your machine</h2><span>{modelFiles.length} {modelFiles.length === 1 ? 'model' : 'models'}</span></div><div className="model-list">{modelFiles.map(model => { const hasProjector = localModels.some(file => isProjector(file.path) && folder(file.path) === folder(model.path)); return <div key={model.path} className={`local-model-entry${model.path === settings.model_path ? ' selected' : ''}`}><button className="model-row" onClick={() => { selectModel(model.path); setTab('loading'); }}><AuthorLogo author={accountFor(model.path)}/><span><strong>{nameFor(model.path) ?? model.name}</strong><small>{nameFor(model.path) && nameFor(model.path) !== model.name.replace(/\.gguf$/i, '') ? `${model.name} / ` : ''}{(model.size / 1e9).toFixed(2)} GB / <code>{model.path}</code></small></span>{hasProjector && <span className="chip" title="A multimodal projector is in the same folder. Turn it on in Loading.">Vision available</span>}{model.mtp && <span className="chip" title="This model has MTP layers, or a matching MTP head is in the same folder. Turn it on in Loading.">MTP available</span>}{model.decision === 'winnow-v1' && <span className="chip" title="No built-in decision support, so Decision mode Auto reads it as a non-native model.">Non-native model</span>}{model.decision == null && settings.decision_mode === 'auto' && <span className="chip warning" title="No built-in decision support, and Noullama doesn't know how to prompt this model. Loading it will fail unless you set Decision mode in Loading.">Not a decision model</span>}{aliasesFor(model.path).length > 0 && <span className="chip" title={`API aliases: ${aliasesFor(model.path).join(', ')}`}>{aliasesFor(model.path).length === 1 ? aliasesFor(model.path)[0] : `${aliasesFor(model.path).length} aliases`}</span>}<span className={`pill model-choice${model.path === settings.model_path ? ' selected-badge' : ''}`}><span className="selection-mark"><Check size={14} weight="bold"/></span>{instances.filter(i => i.path === model.path).length > 1 ? `${instances.filter(i => i.path === model.path).length} loaded` : instances.some(i => i.path === model.path) ? 'Loaded' : model.path === settings.model_path ? 'Selected' : 'Select'}</span></button><button className="icon-button reveal-file" aria-label={`API names for ${model.name}`} title="API names" aria-expanded={aliasEditors.includes(model.path)} onClick={() => setAliasEditors(open => open.includes(model.path) ? open.filter(p => p !== model.path) : [...open, model.path])}><Tags size={18} weight="fill"/></button><CopyButton className="reveal-file" value={model.path} label={`Copy path of ${model.name}`} size={18} weight="fill" onError={copyError}/><button className="icon-button reveal-file" aria-label={`Show ${model.name} in folder`} title="Show in folder" {...busyButton(isBusy('reveal'))} onClick={() => revealFile(model.path)}><FolderOpen size={18} weight="fill"/></button><Reveal open={aliasEditors.includes(model.path)} className="model-alias-reveal">{aliasEditors.includes(model.path) && <div className="row-aliases"><ModelAliases path={model.path} aliases={aliasesFor(model.path)} routes={routes} disabled={!desktop} onSave={saveAliases} onError={copyError}/></div>}</Reveal></div>; })}</div></>}
+          {modelFiles.length > 0 && <><div className="section-heading"><h2>On your machine</h2><span>{modelFiles.length} {modelFiles.length === 1 ? 'model' : 'models'}</span></div><div className="model-list">{modelFiles.map(model => { const hasProjector = localModels.some(file => isProjector(file.path) && folder(file.path) === folder(model.path)); return <div key={model.path} className={`local-model-entry${model.path === settings.model_path ? ' selected' : ''}`}><button className="model-row" onClick={() => { selectModel(model.path); setTab('loading'); }}><AuthorLogo author={accountFor(model.path)}/><span><strong>{nameFor(model.path) ?? model.name}</strong><small>{nameFor(model.path) && nameFor(model.path) !== model.name.replace(/\.gguf$/i, '') ? `${model.name} / ` : ''}{(model.size / 1e9).toFixed(2)} GB / <code>{model.path}</code></small></span>{hasProjector && <span className="chip" title="A multimodal projector is in the same folder. Turn it on in Loading.">Vision available</span>}{model.mtp && <span className="chip" title="This model has MTP layers, or a matching MTP head is in the same folder. Turn it on in Loading.">MTP available</span>}{model.decision === 'winnow-v1' && <span className="chip" title="No built-in decision support, so Decision mode Auto reads it as a non-native model.">Non-native model</span>}{model.decision == null && (libraryEntries.find(entry => entry.path === model.path)?.decision_mode || saved.decision_mode) === 'auto' && <span className="chip warning" title="No built-in decision support, and Noullama doesn't know how to prompt this model. Loading it will fail unless you set Decision mode in Loading.">Not a decision model</span>}{aliasesFor(model.path).length > 0 && <span className="chip" title={`API aliases: ${aliasesFor(model.path).join(', ')}`}>{aliasesFor(model.path).length === 1 ? aliasesFor(model.path)[0] : `${aliasesFor(model.path).length} aliases`}</span>}<span className={`pill model-choice${model.path === settings.model_path ? ' selected-badge' : ''}`}><span className="selection-mark"><Check size={14} weight="bold"/></span>{instances.filter(i => i.path === model.path).length > 1 ? `${instances.filter(i => i.path === model.path).length} loaded` : instances.some(i => i.path === model.path) ? 'Loaded' : model.path === settings.model_path ? 'Selected' : 'Select'}</span></button><button className="icon-button reveal-file" aria-label={`API names for ${model.name}`} title="API names" aria-expanded={aliasEditors.includes(model.path)} onClick={() => setAliasEditors(open => open.includes(model.path) ? open.filter(p => p !== model.path) : [...open, model.path])}><Tags size={18} weight="fill"/></button><CopyButton className="reveal-file" value={model.path} label={`Copy path of ${model.name}`} size={18} weight="fill" onError={copyError}/><button className="icon-button reveal-file" aria-label={`Show ${model.name} in folder`} title="Show in folder" {...busyButton(isBusy('reveal'))} onClick={() => revealFile(model.path)}><FolderOpen size={18} weight="fill"/></button><Reveal open={aliasEditors.includes(model.path)} className="model-alias-reveal">{aliasEditors.includes(model.path) && <div className="row-aliases"><ModelAliases path={model.path} aliases={aliasesFor(model.path)} routes={routes} disabled={!desktop} onSave={saveAliases} onError={copyError}/></div>}</Reveal></div>; })}</div></>}
           <Reveal open={modelFiles.length === 0}>{modelFiles.length === 0 && <div className="local-empty"><FolderOpen size={18}/><p>No models on this machine yet. Download one from the <button className="ghost" onClick={() => setTab('hub')}>Hub</button> or point Noullama at a GGUF file.</p></div>}</Reveal>
           <Reveal open={scanWarnings.length > 0}>{scanWarnings.length > 0 && <div className="hint" role="status">{scanWarnings.map(warning => <p key={warning}>{warning}</p>)}</div>}</Reveal>
           <div className="import-note"><span className="import-tile"><FolderOpen size={23} weight="fill"/></span><div><strong>Local GGUF</strong><p>Already have a GGUF file? Pick it here instead of downloading.</p></div><button className="ghost" {...busyButton(isBusy('browse'))} onClick={() => browseFile('model_path', 'loading')}>Browse local model<ArrowRight size={14}/></button></div>
@@ -1100,8 +1251,8 @@ function App() {
                 control={<NumberField label="Context size" min={512} max={131072} step={1024} value={settings.context_size} onChange={value => edit('context_size', value)}/>}/>
             </SettingSection>
             <SettingSection title="Behaviour">
-              <SettingRow label="Decision mode" descriptionKey={settings.decision_mode} description={(DECISION_MODES.find(([value]) => value === settings.decision_mode) ?? DECISION_MODES[0])[2]}
-                control={<SegmentedControl label="Decision mode">{DECISION_MODES.map(([value, label]) => <button key={value} type="button" className={`${settings.decision_mode === value ? 'on' : ''}${value === 'auto' && settings.decision_mode !== 'auto' ? ' suggested' : ''}`} title={value === 'auto' ? 'Recommended. Picks the right mode for the model.' : undefined} aria-pressed={settings.decision_mode === value} onClick={() => edit('decision_mode', value)}>{label}</button>)}</SegmentedControl>}/>
+              <SettingRow label="Decision mode" descriptionKey={effectiveDecisionMode} description={(DECISION_MODES.find(([value]) => value === effectiveDecisionMode) ?? DECISION_MODES[0])[2]}
+                control={<SegmentedControl label="Decision mode">{DECISION_MODES.map(([value, label]) => <button key={value} type="button" className={`${effectiveDecisionMode === value ? 'on' : ''}${value === 'auto' && effectiveDecisionMode !== 'auto' ? ' suggested' : ''}`} title={value === 'auto' ? 'Recommended. Picks the right mode for the model.' : undefined} aria-pressed={effectiveDecisionMode === value} onClick={() => edit('decision_mode', value)}>{label}</button>)}</SegmentedControl>}/>
               <SettingRow label="Keep context" description="Whether a newly loaded model starts with Keep context on." more="Loaded models have their own switch on their card below; this does not change them."
                 control={<Toggle label={settings.keep_context ? 'On' : 'Off'} ariaLabel="Keep context for new loads" checked={settings.keep_context} onChange={on => edit('keep_context', on)}/>}/>
             </SettingSection>
@@ -1111,14 +1262,15 @@ function App() {
                 status={runtimeFormDirty && <StatusNote tone="warn">The Runtime tab has unsaved changes. Loads use the saved build and shared-library folders until you save them there.</StatusNote>}/>
             </SettingSection>
           </div></section>
-          <div className={`save-bar load-bar ${loadDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={JSON.stringify([loadDirty, reloadSelected, selectedInstances.length, !!selectedInstance, running])}>{loadDirty ? 'You have unsaved changes. Loading saves them first.' : reloadSelected ? 'The selected model was loaded with other settings. Reload model applies these.' : selectedInstances.length > 1 ? `The selected model is loaded ${selectedInstances.length} times. Eject and Reload act on the instance chosen above.` : selectedInstance ? 'The selected model is loaded with these settings.' : running ? 'Settings apply when you load. Loaded models keep the settings they started with.' : 'Settings apply when you load.'}</Reveal><div className="load-bar-actions">
-            <button className="secondary" {...busyButton(modelPending, !loadDirty, isBusy('save-load'))} onClick={() => action('save-load', async () => { await saveLoadSettings(); setNotice({ text: 'Settings saved.', error: false }); })}>Save settings</button>
+          <Reveal open={runtimeUpdating}>{runtimeUpdating && <div className="notice error runtime-update-note"><span>Updating llama.cpp — this should be fast. Loading is paused until the download finishes.</span><button type="button" className="secondary compact" onClick={() => setTab('runtime')}>Automatic update settings</button></div>}</Reveal>
+          <div className={`save-bar load-bar ${loadPanelDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={JSON.stringify([runtimeUpdating, loadPanelDirty, reloadSelected, selectedInstances.length, !!selectedInstance, running])}>{runtimeUpdating ? 'Updating llama.cpp — this should be fast. Loading is paused until it finishes.' : loadPanelDirty ? 'You have unsaved changes. Loading saves them first.' : reloadSelected ? 'The selected model was loaded with other settings. Reload model applies these.' : selectedInstances.length > 1 ? `The selected model is loaded ${selectedInstances.length} times. Eject and Reload act on the instance chosen above.` : selectedInstance ? 'The selected model is loaded with these settings.' : running ? 'Settings apply when you load. Loaded models keep the settings they started with.' : 'Settings apply when you load.'}</Reveal><div className="load-bar-actions">
+            <button className="secondary" {...busyButton(modelPending, !loadPanelDirty, isBusy('save-load'))} onClick={() => action('save-load', async () => { await saveLoadSettings(); setNotice({ text: 'Settings saved.', error: false }); })}>Save settings</button>
             {selectedInstance && <button className="secondary" {...busyButton(modelPending, false, false)} title={selectedInstance.ready ? `Unload ${apiName(selectedInstance)}; other loaded models keep running` : undefined} onClick={() => void eject(selectedInstance.id)}>{selectedInstance.ready ? <Unplug size={13}/> : <Square size={13}/>}{selectedInstance.ready ? 'Eject' : 'Cancel loading'}</button>}
-            {(!selectedInstance || reloadSelected) && <button className="primary" {...busyButton(modelPending, !model.selected || model.missing || splitBlocked || (!!selectedInstance && !selectedInstance.ready), isBusy('start'))} title={!selectedInstance && running ? 'Loads beside the models already loaded' : undefined} onClick={() => void loadSelected({ replace: replaceOnLoad })}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <Play size={14}/>} {showBusy('start') ? 'Starting…' : selectedInstance ? 'Reload model' : running ? 'Load beside' : 'Load model'}</button>}
-            {selectedInstance && <button className={reloadSelected ? 'secondary' : 'primary'} {...busyButton(modelPending, !model.selected || model.missing || splitBlocked, isBusy('start'))} title="Loads one more instance of this file beside the loaded one. It answers to the file's names with a suffix such as -i-2." onClick={() => void loadSelected()}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <Plus size={14}/>} {showBusy('start') ? 'Starting…' : 'Load another instance'}</button>}
+            {(!selectedInstance || reloadSelected) && <button className="primary" {...busyButton(modelPending, !model.selected || model.missing || splitBlocked || runtimeUpdating || (!!selectedInstance && !selectedInstance.ready), isBusy('start'))} title={runtimeUpdating ? 'Updating llama.cpp — this should be fast' : !selectedInstance && running ? 'Loads beside the models already loaded' : undefined} onClick={() => void loadSelected({ replace: replaceOnLoad })}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <Play size={14}/>} {showBusy('start') ? 'Starting…' : selectedInstance ? 'Reload model' : running ? 'Load beside' : 'Load model'}</button>}
+            {selectedInstance && <button className={reloadSelected ? 'secondary' : 'primary'} {...busyButton(modelPending, !model.selected || model.missing || splitBlocked || runtimeUpdating, isBusy('start'))} title={runtimeUpdating ? 'Updating llama.cpp — this should be fast' : "Loads one more instance of this file beside the loaded one. It answers to the file's names with a suffix such as -i-2."} onClick={() => void loadSelected()}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <CleanPlus size={14}/>} {showBusy('start') ? 'Starting…' : 'Load another instance'}</button>}
           </div></div>
           <Reveal open={instances.length > 0}>{instances.length > 0 && <><div className="section-heading"><h2>Loaded</h2><span>{instances.length} {instances.length === 1 ? 'model' : 'models'} · each keeps the settings it was loaded with</span></div><div className="loaded-list">{instances.map(instance => <InstanceCard key={instance.id} instance={instance} account={accountFor(instance.path)} runtime={runtimeName(instance.runtime_path || instance.settings.runtime_path)} aliases={aliasesFor(instance.path)} routes={routes} displayName={apiName(instance)}
-            stale={differsFrom(instance)} canReload={differsFrom(instance) && instance.ready} starting={showBusy('start')} busy={modelPending} ejecting={isBusy(`eject:${instance.id}`)} reloadDisabled={model.missing || splitBlocked} namesDisabled={!desktop}
+            stale={differsFrom(instance)} canReload={differsFrom(instance) && instance.ready} starting={showBusy('start')} busy={modelPending} ejecting={isBusy(`eject:${instance.id}`)} reloadDisabled={model.missing || splitBlocked || runtimeUpdating} namesDisabled={!desktop}
             keepContext={keepsContext(instance)} onKeepContext={on => void toggleKeepContext(instance.id, on)} onClearContext={() => void clearContext(instance.id)}
             onEject={() => void eject(instance.id)} onReload={() => void loadSelected({ replace: instance.id })} onSaveAliases={saveAliases} onSaveSuffix={suffix => saveSuffix(instance.id, suffix)} onSaveInstanceAliases={aliases => saveInstanceAliases(instance.id, aliases)} onError={copyError}/>)}</div></>}</Reveal>
         </>}
@@ -1128,7 +1280,7 @@ function App() {
           <div className="endpoint-list">{([['GET', '/v1/models', 'List the names that reach a loaded model'], ['POST', '/v1/systemone', 'Native state + typed questions'], ['POST', '/v1/chat/completions', 'OpenAI chat response envelope'], ['GET', '/health', 'Gateway health and model readiness']] as const).map(([method, path, text]) => <div key={path}><span className={`method ${method === 'GET' ? 'get' : ''}`}>{method}</span><code>{path}</code><span>{text}</span><CopyButton value={`${apiOrigin}${path}`} label={`Copy ${apiOrigin}${path}`} size={13} onError={copyError}/></div>)}</div>
           <section className="panel code-panel"><div className="panel-heading"><span>Native decision request</span><button className="icon-button" aria-label="Copy native API example" onClick={() => copy(`curl ${apiBase}/systemone${authHeader} -H 'Content-Type: application/json' -d '${requestJson.replace(/'/g, "'\\''")}'`, 'curl')}>{copied === 'curl' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div><pre>{`curl ${apiBase}/systemone${authHeader} \\\n  -H 'Content-Type: application/json' \\\n  -d '${requestJson.replace(/'/g, "'\\''")}'`}</pre></section>
           <section className="panel code-panel"><div className="panel-heading"><span>Python · OpenAI SDK</span><div className="heading-actions"><span className="chip">Non-streaming</span><CopyButton value={pythonExample} label="Copy Python example" onError={copyError}/></div></div><pre>{pythonExample}</pre></section>
-          <div className="api-note"><BookOpen size={18}/><div><strong>Request format</strong><p>Send one user message containing a JSON request with state and questions. The assistant content contains the native result as JSON. Chat history, tools, and streaming are unsupported. Questions use choice, noul, or score; this runtime does not support extraction or multi-select.</p><a href="https://github.com/ggml-org/llama.cpp/blob/b11938/tools/server/README.md#post-v1systemone-typesafe-compatible-system-one-api" target="_blank" rel="noreferrer">llama.cpp decision API reference<ExternalLink size={12}/></a></div></div>
+          <div className="api-note"><BookOpen size={18}/><div><strong>Request format</strong><p>Send one user message with a JSON request (state + questions); the reply holds the result as JSON. No chat history, tools or streaming. Questions: choice, noul or score — no extraction or multi-select.</p><a href="https://github.com/ggml-org/llama.cpp/blob/b11938/tools/server/README.md#post-v1systemone-typesafe-compatible-system-one-api" target="_blank" rel="noreferrer">llama.cpp decision API reference<ExternalLink size={12}/></a></div></div>
         </>}
       </div>
     </main>
