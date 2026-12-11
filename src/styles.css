@@ -604,31 +604,6 @@ main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; }
   background: var(--bad-soft);
   color: var(--bad-text);
 }
-.question-unsupported-text {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
-.question-unsupported-text strong { color: var(--text); }
-.question-unsupported-type {
-  display: inline-flex;
-  align-items: center;
-  min-height: 32px;
-  padding: 0 var(--space-3);
-  border: 1px solid var(--edge);
-  border-radius: var(--r-group);
-  background: var(--well);
-  color: var(--muted);
-  font-size: var(--text-base);
-  font-weight: 600;
-  white-space: nowrap;
-}
-/* The whole normal card, grayed out; the banner and remove button stay full-strength. */
-.question-card-unsupported .question-name-field,
-.question-card-unsupported .question-card-header > .segmented,
-.question-card-unsupported .question-unsupported-type,
-.question-card-unsupported .question-field,
-.question-card-unsupported .question-criteria { opacity: .55; }
 .question-field {
   display: flex;
   flex-direction: column;

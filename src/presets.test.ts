@@ -146,37 +146,25 @@ test('easy questions builder round-trips every built-in preset and validates dup
   assert.throws(() => parseQuestionsJson('{broken'), /Questions JSON is invalid/);
 });
 
-test('unsupported questions are preserved verbatim instead of being fabricated', async () => {
-  const { parseQuestionsJson, serializeQuestionCards, validateQuestionCards } = await import('./questions.ts');
-  const questions = {
-    rank: { type: 'rank', instructions: 'Rank these', criteria: { a: 'x' } },
-    text: 'hello',
-    nothing: null,
-    badChoiceList: { type: 'choice', instructions: 'Pick', criteria: ['a', 'b'] },
-    badChoiceValue: { type: 'choice', instructions: 'Pick', criteria: { a: 1, b: null } },
-    badScore: { type: 'score', instructions: 'Rate', criteria: ['low', 2] },
-    badNoulTrue: { type: 'noul', instructions: '?', criteria: { true: 42, false: 'no' } },
-    badNoulExtra: { type: 'noul', instructions: '?', criteria: { true: 'yes', maybe: 'gradually' } },
-    good: { type: 'choice', instructions: 'Pick', criteria: { a: 'A', b: null } },
-  };
-  const cards = parseQuestionsJson(JSON.stringify(questions));
-  assert.deepEqual(serializeQuestionCards(cards), questions);
-  assert.match(cards.find(c => c.name === 'rank')!.unsupportedReason!, /Unknown type "rank"/);
-  assert.match(cards.find(c => c.name === 'text')!.unsupportedReason!, /Not a question object/);
-  assert.equal(cards.find(c => c.name === 'nothing')!.raw, null);
-  assert.equal(cards.find(c => c.name === 'good')!.raw, undefined);
-  // Preserved entries carry no validation issues of their own.
-  assert.deepEqual(validateQuestionCards(cards), []);
-  // Editing a supported card leaves every preserved entry deep-equal.
-  const edited = cards.map(c => c.name === 'good' ? { ...c, instructionsText: 'Pick one' } : c);
-  const out = serializeQuestionCards(edited);
-  for (const name of ['rank', 'text', 'nothing', 'badChoiceList', 'badChoiceValue', 'badScore', 'badNoulTrue', 'badNoulExtra']) {
-    assert.deepEqual(out[name], questions[name as keyof typeof questions], name);
+test('unsupported questions are refused instead of being fabricated', async () => {
+  const { parseQuestionsJson, serializeQuestionCards } = await import('./questions.ts');
+  const cases: [Record<string, unknown>, RegExp][] = [
+    [{ rank: { type: 'rank', instructions: 'Rank these', criteria: { a: 'x' } } }, /Question "rank" can't be shown in Easy view: unknown type "rank"/],
+    [{ route: { instructions: 'Pick a route', criteria: { a: 'A', b: 'B' } } }, /Question "route" can't be shown in Easy view: question type is missing/],
+    [{ text: 'hello' }, /Question "text" can't be shown in Easy view: not a question object/],
+    [{ nothing: null }, /Question "nothing" can't be shown in Easy view: not a question object/],
+    [{ badChoiceList: { type: 'choice', instructions: 'Pick', criteria: ['a', 'b'] } }, /choice criteria must be an options object/],
+    [{ badChoiceValue: { type: 'choice', instructions: 'Pick', criteria: { a: 1, b: null } } }, /choice criteria values must be text/],
+    [{ badScore: { type: 'score', instructions: 'Rate', criteria: ['low', 2] } }, /score levels must be text/],
+    [{ badNoulTrue: { type: 'noul', instructions: '?', criteria: { true: 42, false: 'no' } } }, /yes\/no criteria must be text/],
+    [{ badNoulExtra: { type: 'noul', instructions: '?', criteria: { true: 'yes', maybe: 'gradually' } } }, /yes\/no criteria has extra keys/],
+  ];
+  for (const [questions, pattern] of cases) {
+    assert.throws(() => parseQuestionsJson(JSON.stringify(questions)), pattern);
   }
-  assert.equal((out.good as { instructions: string }).instructions, 'Pick one');
-  // A preserved name still counts for duplicates, and an empty key survives.
-  const dup = cards.map(c => c.name === 'good' ? { ...c, name: 'rank' } : c);
-  assert.ok(validateQuestionCards(dup).some(i => i.blockingSerialize && /Duplicate question name "rank"/.test(i.message)));
-  const emptyKey = parseQuestionsJson(JSON.stringify({ '': 'x', good: questions.good }));
-  assert.deepEqual(serializeQuestionCards(emptyKey), { '': 'x', good: questions.good });
+  // One unsupported entry blocks the whole parse, even beside supported ones.
+  const good = { type: 'choice', instructions: 'Pick', criteria: { a: 'A', b: null } };
+  assert.throws(() => parseQuestionsJson(JSON.stringify({ good, rank: { type: 'rank', criteria: {} } })), /Question "rank"/);
+  // Supported entries still parse and serialize as before.
+  assert.deepEqual(serializeQuestionCards(parseQuestionsJson(JSON.stringify({ good }))), { good });
 });

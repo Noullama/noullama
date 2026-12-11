@@ -94,21 +94,8 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
         const instructionsInvalid = cardIssues.some(i => i.field === 'instructions' && i.hard);
         const firstCardIssue = cardIssues.find(i => i.hard)?.message ?? null;
 
-        // Unsupported entries render as a normal but disabled card: every
-        // field is shown grayed out, editable only in the JSON view.
-        const unsupported = card.raw !== undefined;
-        const rawObject = unsupported && card.raw !== null && typeof card.raw === 'object' && !Array.isArray(card.raw)
-          ? card.raw as Record<string, unknown>
-          : null;
-        const knownType = !!rawObject && QUESTION_TYPES.some(t => t.value === rawObject.type);
-        const rawTypeLabel = !rawObject
-          ? 'Not an object'
-          : typeof rawObject.type === 'string'
-            ? rawObject.type
-            : rawObject.type === undefined ? 'No type' : 'Invalid type';
-
         return (
-          <div className={`question-card${unsupported ? ' question-card-unsupported' : ''}`} key={card.id} id={`question-card-${card.id}`} aria-disabled={unsupported || undefined}>
+          <div className="question-card" key={card.id} id={`question-card-${card.id}`}>
             <div className="question-card-header">
               <div className="question-name-field">
                 <span className="question-badge">Q{index + 1}</span>
@@ -118,28 +105,22 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   placeholder="question_name"
                   value={card.name}
                   spellCheck={false}
-                  disabled={unsupported}
                   onChange={e => updateCard(card.id, { name: e.target.value })}
                 />
               </div>
-              {unsupported && !knownType ? (
-                <span className="question-unsupported-type" aria-label={`Question ${index + 1} type: ${rawTypeLabel}`}>{rawTypeLabel}</span>
-              ) : (
-                <SegmentedControl label={`Question ${index + 1} type`}>
-                  {QUESTION_TYPES.map(t => (
-                    <button
-                      key={t.value}
-                      type="button"
-                      className={card.type === t.value ? 'on' : ''}
-                      aria-pressed={card.type === t.value}
-                      disabled={unsupported}
-                      onClick={() => updateCard(card.id, { type: t.value })}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </SegmentedControl>
-              )}
+              <SegmentedControl label={`Question ${index + 1} type`}>
+                {QUESTION_TYPES.map(t => (
+                  <button
+                    key={t.value}
+                    type="button"
+                    className={card.type === t.value ? 'on' : ''}
+                    aria-pressed={card.type === t.value}
+                    onClick={() => updateCard(card.id, { type: t.value })}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </SegmentedControl>
               <button
                 type="button"
                 className="icon-button question-remove"
@@ -150,12 +131,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                 <Trash2 size={15}/>
               </button>
             </div>
-
-            {unsupported && (
-              <p className="question-unsupported-text">
-                <strong>Not editable in Easy view.</strong> {card.unsupportedReason ?? 'This question\'s format is not supported here'} — so this card is shown read-only and kept exactly as written. Switch to the JSON view to edit it; removing it here deletes it for good.
-              </p>
-            )}
 
             <div className="question-field">
               <div className="question-field-header">
@@ -168,7 +143,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                       type="button"
                       className={card.instructionsMode === 'text' ? 'on' : ''}
                       aria-pressed={card.instructionsMode === 'text'}
-                      disabled={card.instructionsJsonLocked || unsupported}
+                      disabled={card.instructionsJsonLocked}
                       title={card.instructionsJsonLocked ? 'Structured JSON instructions must be edited as JSON' : undefined}
                       onClick={() => switchInstructionsMode(card, 'text')}
                     >
@@ -178,7 +153,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                       type="button"
                       className={card.instructionsMode === 'json' ? 'on' : ''}
                       aria-pressed={card.instructionsMode === 'json'}
-                      disabled={unsupported}
                       onClick={() => switchInstructionsMode(card, 'json')}
                     >
                       JSON
@@ -191,7 +165,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   <JsonEditor
                     label={`Question ${index + 1} structured instructions JSON`}
                     value={card.instructionsJson}
-                    readOnly={unsupported}
                     onChange={val => {
                       let locked = true;
                       try {
@@ -209,7 +182,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   className="question-textarea"
                   aria-label={`Question ${index + 1} instructions`}
                   aria-invalid={instructionsInvalid || undefined}
-                  disabled={unsupported}
                   rows={2}
                   placeholder="What should the model decide about the state?"
                   value={card.instructionsText}
@@ -233,7 +205,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                           className="choice-key-input"
                           aria-label={`Question ${index + 1} option ${optIndex + 1} name`}
                           aria-invalid={optInvalid || undefined}
-                          disabled={unsupported}
                           placeholder="option_key"
                           value={opt.key}
                           spellCheck={false}
@@ -250,7 +221,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                           className="choice-desc-input"
                           aria-label={`Question ${index + 1} option ${optIndex + 1} description`}
                           placeholder="When to pick this option (optional)"
-                          disabled={unsupported}
                           value={opt.description}
                           onChange={e =>
                             updateCard(card.id, c => ({
@@ -266,7 +236,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                           className="icon-button small choice-remove"
                           aria-label={`Remove option ${opt.key || optIndex + 1}`}
                           title={card.choiceOptions.length <= 2 ? 'Choice requires at least 2 options' : 'Remove option'}
-                          disabled={card.choiceOptions.length <= 2 || unsupported}
+                          disabled={card.choiceOptions.length <= 2}
                           onClick={() =>
                             updateCard(card.id, c => ({
                               ...c,
@@ -283,7 +253,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                 <button
                   type="button"
                   className="ghost compact question-add-sub"
-                  disabled={unsupported}
                   onClick={() =>
                     updateCard(card.id, c => {
                       const used = new Set(c.choiceOptions.map(o => o.key.trim()));
@@ -322,7 +291,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                           className="score-desc-input"
                           aria-label={`Question ${index + 1} level ${lvlIndex + 1} description`}
                           placeholder={lvlIndex === 0 ? 'Lowest level description…' : lvlIndex === card.scoreLevels.length - 1 ? 'Highest level description…' : `Level ${lvlIndex + 1} description…`}
-                          disabled={unsupported}
                           value={lvl.description}
                           onChange={e =>
                             updateCard(card.id, c => ({
@@ -339,7 +307,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                             className="icon-button small"
                             aria-label={`Move level ${lvlIndex + 1} up`}
                             title="Move up"
-                            disabled={lvlIndex === 0 || unsupported}
+                            disabled={lvlIndex === 0}
                             onClick={() =>
                               updateCard(card.id, c => {
                                 const next = [...c.scoreLevels];
@@ -355,7 +323,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                             className="icon-button small"
                             aria-label={`Move level ${lvlIndex + 1} down`}
                             title="Move down"
-                            disabled={lvlIndex === card.scoreLevels.length - 1 || unsupported}
+                            disabled={lvlIndex === card.scoreLevels.length - 1}
                             onClick={() =>
                               updateCard(card.id, c => {
                                 const next = [...c.scoreLevels];
@@ -371,7 +339,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                             className="icon-button small"
                             aria-label={`Remove level ${lvlIndex + 1}`}
                             title={card.scoreLevels.length <= 2 ? 'Score requires at least 2 levels' : 'Remove level'}
-                            disabled={card.scoreLevels.length <= 2 || unsupported}
+                            disabled={card.scoreLevels.length <= 2}
                             onClick={() =>
                               updateCard(card.id, c => ({
                                 ...c,
@@ -389,7 +357,7 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                 <button
                   type="button"
                   className="ghost compact question-add-sub"
-                  disabled={card.scoreLevels.length >= 10 || unsupported}
+                  disabled={card.scoreLevels.length >= 10}
                   onClick={() =>
                     updateCard(card.id, c => ({
                       ...c,
@@ -409,7 +377,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   <input
                     aria-label={`Question ${index + 1} yes description`}
                     placeholder="What counts as Yes (optional)"
-                    disabled={unsupported}
                     value={card.yesMeans}
                     onChange={e => updateCard(card.id, { yesMeans: e.target.value })}
                   />
@@ -419,7 +386,6 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   <input
                     aria-label={`Question ${index + 1} no description`}
                     placeholder="What counts as No (optional)"
-                    disabled={unsupported}
                     value={card.noMeans}
                     onChange={e => updateCard(card.id, { noMeans: e.target.value })}
                   />

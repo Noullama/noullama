@@ -24,10 +24,6 @@ export type QuestionCard = {
   yesMeans: string;
   noMeans: string;
   extraFields: Record<string, unknown>;
-  // Verbatim entry for a question the card model cannot represent losslessly;
-  // serialized back exactly as written (see parseQuestionsJson).
-  raw?: unknown;
-  unsupportedReason?: string;
 };
 
 export type QuestionIssue = {
@@ -105,9 +101,9 @@ function unsupportedReason(rawQuestion: unknown): string | null {
     if (!Array.isArray(criteria)) return 'Score criteria must be a list';
     if (!criteria.every(value => typeof value === 'string')) return 'Score levels must be text';
   } else if (criteria !== undefined) {
-    if (!isPlainObject(criteria)) return 'Yes/No criteria must be an object';
-    if (Object.keys(criteria).some(key => key !== 'true' && key !== 'false')) return 'Yes/No criteria has extra keys';
-    if (['true', 'false'].some(key => criteria[key] !== undefined && typeof criteria[key] !== 'string')) return 'Yes/No criteria must be text';
+    if (!isPlainObject(criteria)) return 'Yes/no criteria must be an object';
+    if (Object.keys(criteria).some(key => key !== 'true' && key !== 'false')) return 'Yes/no criteria has extra keys';
+    if (['true', 'false'].some(key => criteria[key] !== undefined && typeof criteria[key] !== 'string')) return 'Yes/no criteria must be text';
   }
   return null;
 }
@@ -128,47 +124,10 @@ export function parseQuestionsJson(jsonText: string): QuestionCard[] {
   for (const [name, rawQuestion] of Object.entries(obj)) {
     const reason = unsupportedReason(rawQuestion);
     if (reason !== null) {
-      // Display-only decoding for the grayed-out card: fields are populated
-      // as best as possible so the card looks like a normal one, but
-      // serialization emits `raw` verbatim, so nothing here is written back.
-      const qObj = isPlainObject(rawQuestion) ? rawQuestion : null;
-      const rawType = qObj?.type;
-      const knownType = rawType === 'choice' || rawType === 'noul' || rawType === 'score';
-      const criteria = qObj?.criteria;
-      let displayType: QuestionType = knownType ? rawType : 'choice';
-      if (!knownType) {
-        if (Array.isArray(criteria)) displayType = 'score';
-        else if (isPlainObject(criteria) && ('true' in criteria || 'false' in criteria)) displayType = 'noul';
-      }
-      const displayText = (value: unknown) => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value) ?? String(value);
-      const rawInstructions = qObj?.instructions;
-      const extraFields: Record<string, unknown> = {};
-      if (qObj) {
-        for (const [k, v] of Object.entries(qObj)) {
-          if (k !== 'type' && k !== 'instructions' && k !== 'criteria') extraFields[k] = v;
-        }
-      }
-      cards.push({
-        id: uid('q'),
-        name,
-        type: displayType,
-        instructionsText: typeof rawInstructions === 'string' ? rawInstructions : '',
-        instructionsMode: typeof rawInstructions === 'string' || rawInstructions === undefined ? 'text' : 'json',
-        instructionsJson: rawInstructions === undefined ? '""' : JSON.stringify(rawInstructions, null, 2),
-        instructionsJsonLocked: false,
-        choiceOptions: displayType === 'choice' && isPlainObject(criteria)
-          ? Object.entries(criteria).map(([key, value]) => ({ id: uid('opt'), key, description: displayText(value) }))
-          : [],
-        scoreLevels: displayType === 'score' && Array.isArray(criteria)
-          ? criteria.map(item => ({ id: uid('lvl'), description: displayText(item) }))
-          : [],
-        yesMeans: displayType === 'noul' && isPlainObject(criteria) && criteria.true !== undefined ? displayText(criteria.true) : '',
-        noMeans: displayType === 'noul' && isPlainObject(criteria) && criteria.false !== undefined ? displayText(criteria.false) : '',
-        extraFields,
-        raw: rawQuestion,
-        unsupportedReason: reason,
-      });
-      continue;
+      // Easy view cannot represent this entry losslessly, so switching to it
+      // is refused (callers show the error and stay in JSON) rather than
+      // silently rewriting the question into a fabricated card.
+      throw new Error(`Question "${name}" can't be shown in Easy view: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}. Fix it in JSON first.`);
     }
 
     const q = rawQuestion as Record<string, unknown>;
@@ -244,24 +203,6 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
   const seenNames = new Map<string, string>();
   for (const card of cards) {
     const trimmedName = card.name.trim();
-    // Preserved entries have no editable fields to validate, but their names
-    // still count for duplicates (an empty key is a valid JSON key, kept as-is).
-    if (card.raw !== undefined) {
-      if (trimmedName) {
-        if (seenNames.has(trimmedName)) {
-          issues.push({
-            cardId: card.id,
-            field: 'name',
-            message: `Duplicate question name "${trimmedName}".`,
-            blockingSerialize: true,
-            hard: true,
-          });
-        } else {
-          seenNames.set(trimmedName, card.id);
-        }
-      }
-      continue;
-    }
     if (!trimmedName) {
       issues.push({
         cardId: card.id,
@@ -369,11 +310,6 @@ export function validateQuestionCards(cards: QuestionCard[]): QuestionIssue[] {
 export function serializeQuestionCards(cards: QuestionCard[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const card of cards) {
-    // A preserved entry goes back exactly as written, under its exact key.
-    if (card.raw !== undefined) {
-      out[card.name] = card.raw;
-      continue;
-    }
     const key = card.name.trim();
     if (!key) continue;
 
