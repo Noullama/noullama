@@ -107,6 +107,7 @@ When on, a model's earlier decisions are added to each new request, so it can ta
 | `account` | Hugging Face account, for the avatar |
 | `sha256` | recorded hash of the file |
 | `mtp`, `mmproj` | optional MTP head and image projector. Leave empty to look in the model's folder |
+| `decision_mode` | loading decision mode|
 
 - Edits stay a draft until **Save models.yml**. **Edit models.yml** opens it in your text editor instead.
 - Every change is backed up first, and the newest 20 backups are kept. **Backups** opens the folder.
