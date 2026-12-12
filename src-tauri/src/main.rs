@@ -17,6 +17,7 @@ mod runtime;
 mod runtimes;
 mod runtime_updates;
 mod updates;
+mod web;
 
 use runtime::AppState;
 use std::sync::atomic::Ordering;
@@ -44,6 +45,8 @@ fn main() {
             updates.check_on_launch(app.handle().clone());
             app.manage(updates);
             let state = AppState::with_config_dir(data_dir, app.path().app_config_dir()?)?;
+            *state.app_handle.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(app.handle().clone());
             app.manage(state.clone());
             runtime::start_memory_guard(state.clone());
             runtime_updates::start(state.clone());
@@ -119,19 +122,26 @@ fn main() {
             updates::update_state,
             updates::set_update_prefs,
             updates::check_for_update,
-            updates::install_update
+            updates::install_update,
+            web::set_web_password,
+            web::set_web_enabled,
+            web::clear_web_password
         ])
         .build(tauri::generate_context!())
         .expect("Could not initialize noullama")
         .run(|app, event| {
             match event {
                 tauri::RunEvent::ExitRequested { api, code, .. } => {
-                    if !app
-                        .state::<AppState>()
-                        .app
-                        .exit_ready
-                        .load(Ordering::SeqCst)
-                    {
+                    let control = &app.state::<AppState>().app;
+                    if control.exit_ready.load(Ordering::SeqCst) {
+                        // Shutdown already ran (e.g. a signal after "Exit
+                        // application UI"): let the exit proceed.
+                    } else if control.ui_exited.load(Ordering::SeqCst) {
+                        // The tray's "Exit application UI" destroyed the last
+                        // window on purpose: stay alive for the tray, the
+                        // API and the browser interface.
+                        api.prevent_exit();
+                    } else {
                         api.prevent_exit();
                         desktop::request_exit(app, code.unwrap_or(0));
                     }

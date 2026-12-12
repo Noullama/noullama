@@ -64,7 +64,7 @@ function ShaRow({ label, sum, status, canRecord, blocked, pending, onRecord, onC
 }
 
 type Props = {
-  library: LibraryState | null; loadedPaths: string[]; companions: Companion[]; desktop: boolean; scrollPosition: React.RefObject<LibraryScroll>;
+  library: LibraryState | null; loadedPaths: string[]; companions: Companion[]; desktop: boolean; inDesktopApp: boolean; scrollPosition: React.RefObject<LibraryScroll>;
   // The Hub repository each model was downloaded from by the Hub tab, by path.
   hubRepos: Record<string, string>; onOpenHub: (repo: string) => void;
   onSave: (entries: LibraryEntry[], revision: number) => Promise<void>;
@@ -79,10 +79,10 @@ type CompanionGroups = Record<Companion['kind'], CompanionGroup>;
 const emptyRows: LibraryRow[] = [];
 
 const LibraryCard = memo(function LibraryCard({
-  entry, row, loaded, hubRepo, accounts, companions, desktop, edit, remove, pending, run, onBrowse, onRecordSha, onError, onOpenHub,
+  entry, row, loaded, hubRepo, accounts, companions, desktop, inDesktopApp, edit, remove, pending, run, onBrowse, onRecordSha, onError, onOpenHub,
 }: {
   entry: DraftEntry; row?: LibraryRow; loaded: boolean; hubRepo?: string; accounts: string[]; companions: CompanionGroups;
-  desktop: boolean; edit: (id: number, change: Partial<LibraryEntry>) => void; remove: (id: number) => void;
+  desktop: boolean; inDesktopApp: boolean; edit: (id: number, change: Partial<LibraryEntry>) => void; remove: (id: number) => void;
   pending: string | null; run: (name: string, task: () => Promise<void>) => Promise<void>;
 } & Pick<Props, 'onBrowse' | 'onRecordSha' | 'onError' | 'onOpenHub'>) {
       const account = entry.account || authorFromPath(entry.path);
@@ -102,7 +102,7 @@ const LibraryCard = memo(function LibraryCard({
         </div>
         <div className="library-fields">
           <label>Aliases<AliasInput label={`Aliases of ${entry.name}`} aliases={entry.aliases} onChange={aliases => edit(entry.id, { aliases })}/></label>
-          <label>File<div className="file-input-row"><input aria-label={`Path of ${entry.name}`} value={entry.path} onChange={e => edit(entry.id, { path: e.target.value })}/><button type="button" className="secondary" disabled={!desktop} onClick={() => void run('browse', async () => { const path = await onBrowse(); if (path) edit(entry.id, { path, account: entry.account || authorFromPath(path) || '' }); })}><FolderOpen size={14}/>Browse</button></div></label>
+          <label>File<div className="file-input-row"><input aria-label={`Path of ${entry.name}`} value={entry.path} onChange={e => edit(entry.id, { path: e.target.value })}/><button type="button" className="secondary" disabled={!inDesktopApp} onClick={() => void run('browse', async () => { const path = await onBrowse(); if (path) edit(entry.id, { path, account: entry.account || authorFromPath(path) || '' }); })}><FolderOpen size={14}/>Browse</button></div></label>
           <label>Hugging Face account<ComboInput label={`Account of ${entry.name}`} options={accounts} placeholder={authorFromPath(entry.path) ?? 'For the avatar, such as LiquidAI'} value={entry.account} maxLength={96} onChange={account => edit(entry.id, { account })}/></label>
           <div className="library-sha"><span className="field-label">sha256</span>
             <ShaRow label={entry.name} sum={entry.sha256} status={row?.status.model} canRecord={!!row && !row.status.model.missing} blocked={!desktop ? 'Needs the desktop app' : null} pending={pending === `sha:${entry.id}:model`} onRecord={() => void run(`sha:${entry.id}:model`, () => onRecordSha(entry.path, 'model'))} onClear={() => edit(entry.id, { sha256: '' })} onError={onError}/>
@@ -117,7 +117,7 @@ const LibraryCard = memo(function LibraryCard({
             };
             const title = slot === 'mtp' ? 'MTP head' : 'Projector (mmproj)';
             return <div className="library-companion" key={slot}>
-              <label>{title}<div className="file-input-row"><ComboInput label={`${title} of ${entry.name}`} options={options} placeholder="Empty: look in the model's folder" value={entry[slot]} onChange={value => edit(entry.id, { [slot]: value })}/><button type="button" className="secondary" disabled={!desktop} onClick={() => void run('browse', async () => { const path = await onBrowse(); if (path) edit(entry.id, { [slot]: path }); })}><FolderOpen size={14}/>Browse</button></div></label>
+              <label>{title}<div className="file-input-row"><ComboInput label={`${title} of ${entry.name}`} options={options} placeholder="Empty: look in the model's folder" value={entry[slot]} onChange={value => edit(entry.id, { [slot]: value })}/><button type="button" className="secondary" disabled={!inDesktopApp} onClick={() => void run('browse', async () => { const path = await onBrowse(); if (path) edit(entry.id, { [slot]: path }); })}><FolderOpen size={14}/>Browse</button></div></label>
               <Reveal open={entry[slot]}>{entry[slot] && <><span className="field-label">{title} sha256</span>
                 <ShaRow label={`${entry.name} ${title}`} sum={entry[SUM[slot]]} status={row?.status[slot]} canRecord={!!listed && listed === entry[slot] && !row?.status[slot].missing} blocked={!desktop ? 'Needs the desktop app' : null} pending={pending === `sha:${entry.id}:${slot}`} onRecord={() => void run(`sha:${entry.id}:${slot}`, () => onRecordSha(entry.path, slot))} onClear={() => edit(entry.id, { [SUM[slot]]: '' })} onError={onError}/></>}</Reveal>
             </div>;
@@ -129,7 +129,7 @@ const LibraryCard = memo(function LibraryCard({
 // The Library tab: every model in models.yml, editable field by field. Saving
 // writes the file (backing up the old one); edits made in a text editor show
 // up here as soon as they are saved.
-export const Library = memo(function Library({ library, loadedPaths, companions, desktop, scrollPosition, hubRepos, onSave, onReload, onOpenFile, onOpenBackups, onRecordSha, onBrowse, onError, onOpenHub }: Props) {
+export const Library = memo(function Library({ library, loadedPaths, companions, desktop, inDesktopApp, scrollPosition, hubRepos, onSave, onReload, onOpenFile, onOpenBackups, onRecordSha, onBrowse, onError, onOpenHub }: Props) {
   // Start from the loaded file, so the first frame already shows the models
   // instead of the empty state collapsing away after an effect fills them in.
   const nextId = useRef(0);
@@ -215,9 +215,9 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
     <section className="panel library-toolbar">
       <div className="library-file"><FileCog size={17}/><span className="identity-line"><code title={library?.file}>{library?.file ?? 'models.yml'}</code>{library?.file && <CopyButton value={library.file} label="Copy models.yml path" size={12} onError={onError}/>}</span></div>
       <div className="library-actions">
-        <button className="secondary compact" {...busyButton(!!pending, !desktop, pending === 'add')} onClick={() => void run('add', addModel)}><Plus size={13}/>Add model</button>
-        <button className="secondary compact" {...busyButton(!!pending, !desktop, pending === 'open')} title="Open models.yml in your default editor" onClick={() => void run('open', onOpenFile)}><FolderOpen size={13}/>Edit models.yml</button>
-        <button className="secondary compact" {...busyButton(!!pending, !desktop, pending === 'backups')} title="A copy is kept before every change; the newest 20 stay" onClick={() => void run('backups', onOpenBackups)}><ArchiveRestore size={13}/>Backups</button>
+        <button className="secondary compact" {...busyButton(!!pending, !desktop || !inDesktopApp, pending === 'add')} onClick={() => void run('add', addModel)}><Plus size={13}/>Add model</button>
+        <button className="secondary compact" {...busyButton(!!pending, !desktop || !inDesktopApp, pending === 'open')} title="Open models.yml in your default editor" onClick={() => void run('open', onOpenFile)}><FolderOpen size={13}/>Edit models.yml</button>
+        <button className="secondary compact" {...busyButton(!!pending, !desktop || !inDesktopApp, pending === 'backups')} title="A copy is kept before every change; the newest 20 stay" onClick={() => void run('backups', onOpenBackups)}><ArchiveRestore size={13}/>Backups</button>
         <button className="ghost" {...busyButton(!!pending, !desktop || dirty, pending === 'reload')} title={dirty ? 'Save or discard your changes first' : 'Read models.yml again'} onClick={() => void run('reload', onReload)}><RefreshCw size={13} className={visiblePending === 'reload' ? 'spin' : ''}/>Reload</button>
       </div>
     </section>
@@ -228,7 +228,7 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
       <LibraryList scrollPosition={scrollPosition} ids={draft.map(entry => entry.id)} renderRow={index => {
         const entry = draft[index];
         return <LibraryCard entry={entry} row={byPath.get(entry.path)} loaded={loaded.has(entry.path)} hubRepo={hubRepos[entry.path]}
-          accounts={accounts} companions={groups} desktop={desktop} edit={edit} remove={remove}
+          accounts={accounts} companions={groups} desktop={desktop} inDesktopApp={inDesktopApp} edit={edit} remove={remove}
           pending={pending?.startsWith('sha:' + entry.id + ':') ? pending : null}
           run={run} onBrowse={onBrowse} onRecordSha={onRecordSha} onError={onError} onOpenHub={onOpenHub}/>;
       }}/>

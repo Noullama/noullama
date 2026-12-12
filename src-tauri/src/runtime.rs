@@ -146,6 +146,11 @@ pub struct AppState {
     pub load_errors: Arc<Mutex<Vec<LoadError>>>,
     pub presets_lock: Arc<Mutex<()>>,
     pub api_keys: Arc<KeyStore>,
+    // Browser-interface password config (its own 0600 file, never settings).
+    pub web: Arc<crate::web::WebStore>,
+    // The desktop host, set once at startup. The browser bridge uses it to
+    // reach the same managed state and commands as the webview.
+    pub app_handle: Arc<std::sync::Mutex<Option<tauri::AppHandle>>>,
     // models.yml, and the sha256 work around it.
     pub library: Arc<Mutex<crate::library::Library>>,
     pub hashing: Arc<crate::library::HashJobs>,
@@ -714,6 +719,8 @@ impl AppState {
             load_errors: Default::default(),
             presets_lock: Default::default(),
             api_keys: Arc::new(KeyStore::new(config_dir)),
+            web: Arc::new(crate::web::WebStore::new(&data_dir)),
+            app_handle: Default::default(),
             library: Default::default(),
             hashing: Default::default(),
             mismatches: Default::default(),
@@ -732,6 +739,12 @@ impl AppState {
                 .timeout(Duration::from_secs(120))
                 .build()?,
         })
+    }
+    pub fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.app_handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
     pub async fn log(&self, line: String) {
         let mut logs = self.logs.lock().await;
@@ -1491,8 +1504,10 @@ pub async fn state_snapshot(state: &AppState) -> Result<Value, String> {
     // snapshot reports no hardware rather than waiting on nvidia-smi.
     // The load panel's fit comes from `load_fit`, for its unsaved values.
     let hardware = crate::hardware::cached();
+    let (web_ui_enabled, web_password_set, web_username) = state.web.view().await;
     Ok(
         json!({"settings": settings, "running": running, "ready": ready,
+        "web_ui_enabled": web_ui_enabled, "web_password_set": web_password_set, "web_username": web_username,
         "instances": loaded, "default_model": default.map(|i| i.id.clone()), "routes": routes, "library": library,
         "logs": logs, "log_path": state.log_path, "downloads": downloads, "loaded_model": loaded_model,
         "download_dir": model_directory(&settings, &state.data_dir),

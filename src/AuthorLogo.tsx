@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { backendConnected, invoke } from './backend';
 import { SpinnerGapIcon as Spinner } from '@phosphor-icons/react/dist/icons/SpinnerGap';
 import { authorImageSources } from './author-image';
 
@@ -20,7 +20,7 @@ export function authorFromPath(path: string): string | null {
 export function AuthorLogo({ author, size = 28 }: { author: string | null; size?: number }) {
   const pixels = Math.max(24, Math.min(192, Math.round((size - 2) * window.devicePixelRatio)));
   const key = author ? `${author}:${pixels}` : '';
-  const lookup = !!author && isTauri();
+  const lookup = !!author && backendConnected();
   const [url, setUrl] = useState<string | null | undefined>(() => lookup ? resolved.get(key) : null);
   const [failed, setFailed] = useState(false);
   const [useAvatar, setUseAvatar] = useState(false);

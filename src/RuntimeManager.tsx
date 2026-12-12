@@ -1,7 +1,7 @@
 import { Reveal } from './Reveal';
 import { busyButton, useDelayedPending } from './busy-button';
 import React, { useEffect, useRef, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { backendConnected, invoke } from './backend';
 import { Select } from './Select';
 import { CopyButton } from './CopyButton';
 import { DownloadSimpleIcon as ArrowDownToLine } from '@phosphor-icons/react/dist/icons/DownloadSimple';
@@ -37,7 +37,7 @@ function InstallStatus({ progress, label }: { progress?: RuntimeDownload; label:
 // Both share the build scan; each download has its own progress, and only
 // one runtime download runs at a time.
 export function RuntimeManager({ updateProgress, currentPath, currentName, running, progress, onSelect, onRefresh, children, cpuPath, cpuName, cpuProgress, onSelectCpu, cpuChildren }: { updateProgress?: RuntimeDownload; currentPath: string; currentName: string; running: boolean; progress?: RuntimeDownload; onSelect: (runtime: LocalRuntime) => void; onRefresh: () => Promise<void>; children?: React.ReactNode; cpuPath: string; cpuName: string; cpuProgress?: RuntimeDownload; onSelectCpu: (runtime: LocalRuntime) => void; cpuChildren?: React.ReactNode }) {
-  const desktop = isTauri();
+  const desktop = backendConnected();
   const [scan, setScan] = useState<Scan | null>(null);
   const [backend, setBackendState] = useState(() => savedBackend() ?? 'cpu');
   const setBackend = (value: string | ((current: string) => string)) => setBackendState(current => {

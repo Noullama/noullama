@@ -15,6 +15,11 @@ pub struct AppControl {
     pub quit_confirmation: AtomicBool,
     pub exit_ready: AtomicBool,
     pub tray_created: AtomicBool,
+    // Set while the tray's "Exit application UI" has the window destroyed:
+    // the resulting last-window exit request must keep the process alive
+    // (tray, API and browser UI carry on), not start a quit. Cleared when
+    // the window is shown or rebuilt again.
+    pub ui_exited: AtomicBool,
     pub active_api_port: AtomicU16,
     pub api_stop: watch::Sender<bool>,
     pub api_task: Mutex<Option<JoinHandle<()>>>,
@@ -36,6 +41,7 @@ impl Default for AppControl {
             quit_confirmation: AtomicBool::new(false),
             exit_ready: AtomicBool::new(false),
             tray_created: AtomicBool::new(false),
+            ui_exited: AtomicBool::new(false),
             active_api_port: AtomicU16::new(0),
             api_stop: watch::channel(false).0,
             api_task: Mutex::new(None),

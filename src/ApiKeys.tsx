@@ -1,7 +1,7 @@
 import { Reveal } from './Reveal';
 import { busyButton, useDelayedPending } from './busy-button';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from './backend';
 import { KeyIcon as KeyRound } from '@phosphor-icons/react/dist/icons/Key';
 import { TrashIcon as Trash2 } from '@phosphor-icons/react/dist/icons/Trash';
 import { CopyButton } from './CopyButton';
@@ -22,9 +22,10 @@ type KeyInfo = {
 
 type CreatedKey = { key: string; info: KeyInfo };
 
-export function ApiKeys({ active, desktop, required, models, onToggle, onCopyError, onOpenLibrary }: {
+export function ApiKeys({ active, desktop, locked, required, models, onToggle, onCopyError, onOpenLibrary }: {
   active: boolean;
   desktop: boolean;
+  locked?: boolean;
   required: boolean;
   models: LibraryEntry[];
   onToggle: (on: boolean) => void;
@@ -60,10 +61,14 @@ export function ApiKeys({ active, desktop, required, models, onToggle, onCopyErr
     return () => { stale = true; };
   }, [active, desktop, keys]);
 
+  // Locked (browser access disabled): the modal delete dialog lives in the
+  // top layer, outside the inert shell's reach, so close it outright.
+  useEffect(() => { if (locked) setDeleteTarget(null); }, [locked]);
+
   useLayoutEffect(() => {
     const dialog = deleteDialog.current;
     if (!dialog) return;
-    if (deleteTarget && !dialog.open) {
+    if (deleteTarget && !locked && !dialog.open) {
       dialog.showModal();
       cancelDelete.current?.focus();
     } else if (!deleteTarget && dialog.open) {

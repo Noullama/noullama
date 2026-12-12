@@ -12,7 +12,7 @@ Decision models answer typed questions about a piece of content, such as "which 
 - downloads models from Hugging Face and llama.cpp builds from GitHub
 - loads one or more models, on a GPU, split across GPUs, or on the CPU
 - lets you try questions in a **Playground**
-- serves them to your own code through a **local API** and a **Python client**
+- serves them to your own code through a **local API** and a **Python client**, and can serve the same interface to your web browser if you turn it on
 - protects your machine from loads that won't fit in memory
 
 Linux x86-64 only, in early beta.
@@ -30,6 +30,7 @@ Linux x86-64 only, in early beta.
   - [Images and MTP](#images-and-mtp)
   - [Decision modes](#decision-modes)
 - [Local API](#local-api)
+- [Browser interface](#browser-interface)
 - [Python client](#python-client)
 - [Safety checks](#safety-checks)
   - [Memory protection](#memory-protection)
@@ -282,6 +283,19 @@ print(json.loads(response.choices[0].message.content)["answers"])
 
 </details>
 
+## Browser interface
+
+The same interface is also served to your web browser at the local API's address — no second app to install or keep in sync.
+
+1. In the **Settings** tab, under **Browser interface**, set a username and password, then turn it on.
+2. Open `http://127.0.0.1:<port>/` (the panel shows the exact address, and can open it for you). Your browser asks for that username and password; a password manager can fill them.
+
+- It shares the Local API's port and listener: this machine only, never the network. The `/v1/` API above is unchanged and does not need this password.
+- It's **off until you set a password and turn it on**. Turning it off, or removing the password, closes it at once — a browser tab that's already open then shows a grayed-out lock screen (visible, but not interactable, scrolling included) instead of an error. The refusal is server-side: while it's off the app answers 404 to the page, its assets and every interface command, so editing the page can't regain access. The password is kept on disk only as an Argon2id hash.
+- A signed-in browser session has the run of the app — settings, loading, downloads, API keys — so treat this password like the desktop app itself: strong, unique, and not shared. (The `/v1/` API above has its own optional API keys and is unaffected by this toggle.)
+- Everything works as in the desktop app — Playground, loading, Hub, Library, settings — except a few desktop-only actions: the file picker (type the path instead), opening folders or `models.yml` in your editor, quitting Noullama, installing app updates, and changing the browser sign-in itself.
+- Running from source with `npm run desktop`: run `npm run build` once first so the browser gets a current frontend. Packaged builds embed it, so there's nothing to do there.
+
 ## Python client
 
 Ask a loaded model questions from Python. Python 3.10+, no dependencies.
@@ -346,6 +360,7 @@ If you replaced a file on purpose, press **Accept new sha256** in Library.
 ## Running in the background
 
 - With a system tray, closing the window keeps models, downloads and the API running. **Open Noullama** in the tray brings it back.
+- **Exit application UI** in the tray menu goes further: it closes the desktop window entirely — WebKit process and its memory included — while models, downloads, the API and the [browser interface](#browser-interface) keep running. **Open Noullama** rebuilds the window.
 - **Quit Noullama**, in the tray or sidebar, asks first. Quitting stops the API, every model and any downloads.
 - On Linux the tray needs an AppIndicator library and a tray host. GNOME may need an AppIndicator extension. Without one, closing the window asks whether to quit.
 
@@ -368,6 +383,7 @@ Everything is under `~/.local/share/dev.noullama.desktop`:
 | Path | Holds |
 | --- | --- |
 | `settings.json` | settings |
+| `web-ui.json` | browser-interface sign-in (on/off, username, Argon2id password hash — not the password itself) |
 | `models.yml` | the model library |
 | `backups/models/` | models.yml backups |
 | `presets.json` | saved Playground presets |
@@ -423,6 +439,7 @@ cargo test --manifest-path src-tauri/Cargo.toml \
 - Question types are `choice`, `noul` and `score` only.
 - The OpenAI-compatible endpoint is a decision adapter, not a chat API.
 - Playground input is kept only in saved presets, and Keep context is lost on restart.
+- The browser interface is localhost-only and off until you set a password for it in **Settings**; the desktop-only actions listed under [Browser interface](#browser-interface) aren't available in a browser.
 
 [Report a bug](https://github.com/Noullama/noullama/issues/new?template=bug_report.md) or [request a feature](https://github.com/Noullama/noullama/issues/new?template=feature_request.md).
 

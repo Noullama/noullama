@@ -1,13 +1,15 @@
 use crate::api_keys::{Access, Rejection};
 use crate::runtime::{validate_request, AnyError, AppState, RouteError, ANY_AVAILABLE};
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
-    http::StatusCode,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
 type ApiResult = Result<Json<Value>, ApiError>;
@@ -19,16 +21,148 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/systemone", post(systemone))
         .route("/v1/chat/completions", post(chat))
-        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
+    // The browser interface (see web.rs): the built frontend plus its
+    // command bridge. The larger limit covers decision images sent from
+    // the Playground, which the 16 MiB API limit would reject.
+    let web = Router::new()
+        .route("/ui/command/{command}", post(web_command))
+        .route("/", get(web_root))
+        .route("/{*path}", get(web_asset))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .fallback(|| async { StatusCode::NOT_FOUND });
+    Router::new()
+        .merge(api)
+        .merge(web)
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), web_auth))
         .layer(middleware::from_fn_with_state(state.clone(), loopback_only))
         .with_state(state)
+}
+
+/// Gates everything that is not the local API behind the browser-interface
+/// password. Off (the default) answers 404, so the surface is not there at
+/// all. Basic auth is what password managers fill in; a wrong guess waits
+/// a little and gets 401 with a fresh prompt.
+async fn web_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/health" || path.starts_with("/v1/") {
+        return next.run(request).await;
+    }
+    if !state.web.enabled().await {
+        // Marked so an already-open browser tab can tell "turned off" from
+        // a failure and show its lock screen instead of an error toast.
+        let mut response = StatusCode::NOT_FOUND.into_response();
+        response.headers_mut().insert(
+            "x-noullama-web-disabled",
+            HeaderValue::from_static("1"),
+        );
+        return response;
+    }
+    let credentials = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        .and_then(|(_, encoded)| STANDARD.decode(encoded.trim()).ok())
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .and_then(|text| text.split_once(':').map(|(user, pass)| (user.to_owned(), pass.to_owned())));
+    let verified = match credentials {
+        Some((user, pass)) => state.web.verify(&user, &pass).await,
+        None => false,
+    };
+    if !verified {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let mut response = ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Sign in with the browser-interface username and password.".into(),
+        )
+        .into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Noullama\", charset=\"UTF-8\""),
+        );
+        return response;
+    }
+    next.run(request).await
+}
+
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: https://cdn-avatars.huggingface.co https://cdn-uploads.huggingface.co; \
+    connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+async fn web_root(State(state): State<AppState>) -> Response {
+    web_asset_inner(state, String::new()).await
+}
+
+async fn web_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    web_asset_inner(state, path).await
+}
+
+async fn web_asset_inner(state: AppState, path: String) -> Response {
+    if path == "health" || path.starts_with("v1/") || path.starts_with("ui/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some((bytes, mime)) = crate::web::asset(&state, &path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = Body::from(bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(WEB_CSP));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    let cache = if path.is_empty() || path == "index.html" {
+        "no-store"
+    } else if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
+}
+
+async fn web_command(
+    State(state): State<AppState>,
+    Path(command): Path<String>,
+    request: Request,
+) -> Response {
+    let bytes = match axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large.".into())
+                .into_response()
+        }
+    };
+    let args: Value = if bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(args) => args,
+            Err(error) => {
+                return ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("Request body is not valid JSON: {error}"),
+                )
+                .into_response()
+            }
+        }
+    };
+    if !args.is_object() {
+        return ApiError(StatusCode::BAD_REQUEST, "Command arguments must be a JSON object.".into())
+            .into_response();
+    }
+    match crate::web::dispatch(&state, &command, args).await {
+        Ok(value) => Json(value).into_response(),
+        Err((status, message)) => ApiError(status, message).into_response(),
+    }
 }
 
 async fn loopback_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -483,6 +617,129 @@ pub(crate) mod tests {
         }
         std::fs::remove_dir_all(path).unwrap();
     }
+    #[tokio::test]
+    async fn browser_interface_is_off_then_password_gated() {
+        let path = std::env::temp_dir().join(format!("noullama-web-http-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(path.clone()).unwrap();
+        let dist = path.join("dist");
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        std::fs::write(dist.join("index.html"), "<html><head><title>x</title></head></html>").unwrap();
+        std::fs::write(dist.join("assets/app.js"), "console.log(1)").unwrap();
+        state.web.set_dist_dir(dist).await;
+        let app = router(state.clone());
+        let get = |uri: &'static str, auth: Option<String>| {
+            let mut request = Request::builder().uri(uri).header("host", "127.0.0.1:11435");
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let basic = |user: &str, pass: &str| format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")));
+        // Off by default: no interface at all, and the API is unaffected.
+        let response = app.clone().oneshot(get("/", None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-noullama-web-disabled"], "1");
+        assert_eq!(
+            app.clone().oneshot(get("/health", None)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        state.web.set_password("andrew", "correct horse").await.unwrap();
+        // Password set but still disabled: valid credentials must not get
+        // in — this is what stops an already-open tab (overlay removed in
+        // devtools included) from reaching assets or the command bridge.
+        // Every alternate spelling of the bridge path stays shut too: the
+        // gate runs before routing on the raw path, and the few spellings
+        // that slip the pass-through check (``/v1/..``) match no route.
+        {
+            let auth = basic("andrew", "correct horse");
+            for uri in ["/", "/assets/app.js", "/index.html", "/ui/command/list_presets"] {
+                let response = app.clone().oneshot(get(uri, Some(auth.clone()))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "GET {uri}");
+                assert_eq!(response.headers()["x-noullama-web-disabled"], "1", "GET {uri}");
+            }
+            let post = |uri: &'static str| {
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("host", "127.0.0.1:11435")
+                    .header("authorization", auth.clone())
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap()
+            };
+            for uri in [
+                "/ui/command/list_presets",
+                "/ui/command/list_presets/",
+                "/%75i/command/list_presets",
+                "//ui/command/list_presets",
+                "/ui/command/%6cist_presets",
+                "/x/../ui/command/list_presets",
+                "/UI/command/list_presets",
+                "/v1/../ui/command/list_presets",
+                "/v1/%2e%2e/ui/command/list_presets",
+            ] {
+                let response = app.clone().oneshot(post(uri)).await.unwrap();
+                assert!(
+                    matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                    "POST {uri}: {}",
+                    response.status()
+                );
+            }
+        }
+        state.web.set_enabled(true).await.unwrap();
+        // No (or wrong) credentials: a Basic prompt a password manager can fill.
+        for auth in [None, Some(basic("andrew", "wrong horse"))] {
+            let response = app.clone().oneshot(get("/", auth)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(response.headers()["www-authenticate"].to_str().unwrap().contains("Basic"));
+        }
+        // Signed in: the built frontend, marked as the web UI, under a CSP.
+        let response = app.clone().oneshot(get("/", Some(basic("andrew", "correct horse")))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'self'"));
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("noullama-web-ui"));
+        let response = app
+            .clone()
+            .oneshot(get("/assets/app.js", Some(basic("andrew", "correct horse"))))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "public, max-age=31536000, immutable");
+        // Traversal never reaches the filesystem.
+        let response = app
+            .clone()
+            .oneshot(get("/%2e%2e/settings.json", Some(basic("andrew", "correct horse"))))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // The bridge refuses desktop-only commands even signed in...
+        let command = |name: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/ui/command/{name}"))
+                .header("host", "127.0.0.1:11435")
+                .header("authorization", basic("andrew", "correct horse"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(command("install_update")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // The web-config commands stay desktop-only even for a signed-in
+        // browser session: re-enabling or changing the password from a
+        // tampered page is refused here, not just hidden in the UI.
+        for name in ["set_web_password", "set_web_enabled", "clear_web_password"] {
+            let response = app.clone().oneshot(command(name)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+        }
+        // ...and an allowed command reaches the dispatcher (503 here: this
+        // test state has no desktop host to mint command state from).
+        let response = app.clone().oneshot(command("list_presets")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     fn request() -> Value {
         json!({"state":"charged twice", "questions":{"route":{"type":"choice","instructions":"Which team?", "criteria":{"billing":null,"technical":null}}}})
     }

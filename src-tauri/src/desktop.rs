@@ -41,7 +41,10 @@ pub fn request_quit(app: tauri::AppHandle) {
     // Tells the window at once, so the prompt does not wait for the next
     // snapshot poll. The poll still shows it if the event is missed.
     let _ = app.emit("quit-requested", ());
-    open_window(&app);
+    // No window to confirm in: the user asked to quit from the tray, so do.
+    if !open_window(&app) {
+        request_exit(&app, 0);
+    }
 }
 
 #[tauri::command]
@@ -49,12 +52,60 @@ pub fn cancel_quit(state: tauri::State<'_, AppState>) {
     state.app.quit_confirmation.store(false, Ordering::SeqCst);
 }
 
-fn open_window(app: &tauri::AppHandle) {
+fn open_window(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<AppState>();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        state.app.ui_exited.store(false, Ordering::SeqCst);
+        return true;
     }
+    // The window was destroyed by "Exit application UI": rebuild it from
+    // the same config the app started with. Only clear `ui_exited` once a
+    // window exists again, so a failed rebuild keeps absorbing the
+    // last-window exit instead of quitting the app.
+    let windows = &app.config().app.windows;
+    let rebuilt = windows
+        .iter()
+        .find(|config| config.label == "main")
+        .and_then(|config| tauri::WebviewWindowBuilder::from_config(app, config).ok())
+        .map(|builder| builder.build());
+    let failure = match &rebuilt {
+        Some(Ok(_)) => {
+            state.app.ui_exited.store(false, Ordering::SeqCst);
+            None
+        }
+        Some(Err(error)) => Some(format!("Could not reopen the application window: {error}")),
+        None => Some("Could not reopen the application window: no main window config.".into()),
+    };
+    if let Some(message) = failure {
+        let state = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            state.log(message).await;
+        });
+        return false;
+    }
+    true
+}
+
+/// Closes the desktop window for good (its WebKit process goes with it)
+/// while the app itself — models, API, downloads and the browser
+/// interface — keeps running in the tray. `destroy` skips the
+/// close-requested handler, so no quit prompt and no hide-to-tray; the
+/// last-window exit request it causes is absorbed via
+/// `AppControl::ui_exited` in main.rs.
+fn exit_application_ui(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>().inner().clone();
+    state.app.ui_exited.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+    tauri::async_runtime::spawn(async move {
+        state
+            .log("Application UI closed. Models, API and browser interface keep running.".into())
+            .await;
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -101,8 +152,9 @@ pub fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let open = MenuItem::with_id(app, "open", "Open Noullama", true, None::<&str>)?;
+    let exit_ui = MenuItem::with_id(app, "exit-ui", "Exit application UI", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Noullama", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &exit_ui, &quit])?;
     let icon = app
         .default_window_icon()
         .ok_or("Tray icon is unavailable")?
@@ -113,7 +165,10 @@ pub fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => open_window(app),
+            "open" => {
+                open_window(app);
+            }
+            "exit-ui" => exit_application_ui(app),
             "quit" => request_quit(app.clone()),
             _ => {}
         })

@@ -22,6 +22,11 @@ export function containScrollChaining() {
 
   function tick(el: Element, anim: ScrollAnimation) {
     anim.raf = requestAnimationFrame(() => {
+      // Locked (browser access disabled): freeze in place, no glide.
+      if (document.documentElement.classList.contains('web-locked')) {
+        animations.delete(el);
+        return;
+      }
       if (!el.isConnected) {
         animations.delete(el);
         return;
@@ -92,6 +97,7 @@ export function containScrollChaining() {
   };
 
   const onWheel = (event: WheelEvent) => {
+    if (document.documentElement.classList.contains('web-locked')) return;
     if (event.defaultPrevented || event.ctrlKey || event.deltaY === 0) return;
     if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
     const target = event.target instanceof Element ? event.target : null;
