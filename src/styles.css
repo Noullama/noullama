@@ -449,7 +449,11 @@ main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; }
 .timing { font-size: 12px; color: var(--text-secondary); font-family: var(--mono); }
 .timing-button { display: inline-flex; align-items: center; padding: 3px 7px; border-radius: 6px; font-weight: 500; transition: background-color var(--motion-fast) ease-out, color var(--motion-fast) ease-out; }
 .timing-button:hover { background: var(--raised); color: var(--text); }
-.result-code { flex: 1 1 auto; min-height: 240px; background: var(--well); }
+.result-code { flex: 1 1 auto; min-height: 240px; display: flex; flex-direction: column; background: var(--well); }
+/* The editor host must take its height from flex layout, not a percentage:
+   against an indefinite parent height CodeMirror falls back to full content
+   height and overflows the panel. */
+.result-code > .json-editor { flex: 1; height: auto; min-height: 0; }
 /* Result fills the left column's remaining height and scrolls inside itself,
    so State stays put and long answers don't push the panel down the column. */
 .playground-main > .results-panel { flex: 1 1 auto; margin-top: 16px; }
@@ -1712,8 +1716,11 @@ button[aria-busy=true]::after {
 .library-companion > .reveal > .reveal-content { display: grid; gap: 6px; padding-top: 6px; }
 .setting-section > .setting-rows > .reveal > .reveal-content > .status-note { margin-block: var(--space-2) var(--space-1); }
 .sidebar-bottom > .reveal .nav-item { width: 100%; }
-.results-panel > .reveal { flex: 1; display: grid; }
-.results-panel > .reveal > .reveal-content { display: grid; }
+/* Flex, not grid: the children (.result-code, .empty-result) size by flex,
+   and a grid item's height is indefinite for percentage-height descendants,
+   which collapses the CodeMirror height chain in the result JSON view. */
+.results-panel > .reveal { flex: 1; display: flex; flex-direction: column; }
+.results-panel > .reveal > .reveal-content { flex: 1; display: flex; flex-direction: column; }
 .model-alias-reveal { flex: 0 0 100%; margin-top: -4px; }
 .model-alias-reveal > .reveal-content { padding-top: 4px; }
 .rail-model { row-gap: 0; }
