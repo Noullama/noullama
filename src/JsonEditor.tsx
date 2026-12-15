@@ -53,8 +53,10 @@ export function JsonEditor({ value, onChange, label, readOnly = false }: { value
   change.current = onChange;
   useEffect(() => {
     if (!host.current) return;
+    // Packaged Tauri adds a CSP nonce to the startup stylesheet. Reuse it for CodeMirror's generated styles.
+    const nonce = host.current.ownerDocument.head.querySelector<HTMLStyleElement>('style[nonce]')?.nonce ?? '';
     const view = new EditorView({ parent: host.current, state: EditorState.create({ doc: value, extensions: [
-      json(), theme, EditorView.lineWrapping, syntaxHighlighting(colors), lineNumbers(), highlightActiveLineGutter(),
+      json(), theme, EditorView.cspNonce.of(nonce), EditorView.lineWrapping, syntaxHighlighting(colors), lineNumbers(), highlightActiveLineGutter(),
       drawSelection(), bracketMatching(), foldGutter({ markerDOM: foldMarker }), indentOnInput(), history(),
       linter(jsonParseLinter(), { delay: 200 }), lintGutter(),
       keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
