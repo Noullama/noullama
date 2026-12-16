@@ -18,7 +18,8 @@ import { HuggingFaceLogo } from './HuggingFaceLogo';
 import { ComboInput } from './Select';
 
 // One entry of models.yml, as the editor holds it.
-export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string; decision_mode?: string };
+export type DeviceSelection = { device: string; split_mode: string; tensor_split: string };
+export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string; decision_mode?: string; runtime_path?: string; runtime_device?: DeviceSelection };
 export type Slot = 'model' | 'mtp' | 'mmproj';
 type FileStatus = { missing: boolean; hashing: boolean; mismatch: string | null };
 // As the backend reports it: the entry plus what it found about each file.
@@ -30,7 +31,7 @@ export type LibraryState = { entries: LibraryRow[]; error: string | null; revisi
 
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const stemOf = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.gguf$/i, '');
-const strip = ({ name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '', decision_mode: decision_mode ?? '' });
+const strip = ({ name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '', decision_mode: decision_mode ?? '', runtime_path: runtime_path ?? '', runtime_device });
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '');
 const same = (a: LibraryEntry[], b: LibraryEntry[]) => JSON.stringify(a.map(strip)) === JSON.stringify(b.map(strip));
 
@@ -122,6 +123,7 @@ const LibraryCard = memo(function LibraryCard({
                 <ShaRow label={`${entry.name} ${title}`} sum={entry[SUM[slot]]} status={row?.status[slot]} canRecord={!!listed && listed === entry[slot] && !row?.status[slot].missing} blocked={!desktop ? 'Needs the desktop app' : null} pending={pending === `sha:${entry.id}:${slot}`} onRecord={() => void run(`sha:${entry.id}:${slot}`, () => onRecordSha(entry.path, slot))} onClear={() => edit(entry.id, { [SUM[slot]]: '' })} onError={onError}/></>}</Reveal>
             </div>;
           })}
+          <label>llama.cpp path<input aria-label={`llama.cpp path for ${entry.name}`} placeholder="Use Runtime settings" title="Absolute path to llama-server or its build folder" value={entry.runtime_path ?? ''} onChange={e => edit(entry.id, { runtime_path: e.target.value })}/></label>
         </div>
       </section>;
 });
@@ -184,7 +186,7 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
     if (!path) return;
     if (draft.some(e => e.path === path)) { onError(`${stemOf(path)} is already in models.yml.`); return; }
     const id = ++nextId.current;
-    setDraft(entries => [...entries, { id, name: uniqueName(stemOf(path), entries), aliases: [], path, account: authorFromPath(path) ?? '', sha256: '', mtp: '', mtp_sha256: '', mmproj: '', mmproj_sha256: '', decision_mode: '' }]);
+    setDraft(entries => [...entries, { id, name: uniqueName(stemOf(path), entries), aliases: [], path, account: authorFromPath(path) ?? '', sha256: '', mtp: '', mtp_sha256: '', mmproj: '', mmproj_sha256: '', decision_mode: '', runtime_path: '' }]);
   }
   function discard() {
     if (!library) return;

@@ -4,7 +4,10 @@
 //! Noullama rereads it whenever it changes on disk and backs it up before
 //! every change it makes.
 
-use crate::runtime::{file_stem, is_reserved, normalize_aliases, reserved_message, AppState};
+use crate::{
+    devices::DeviceSelection,
+    runtime::{file_stem, is_reserved, normalize_aliases, reserved_message, AppState, Settings},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -36,6 +39,10 @@ const HEADER: &str = "\
 #   decision_mode  How decisions are read for this model: auto, native
 #            (Built-in) or winnow (Non-native model). Empty: the general
 #            Decision mode setting in Noullama's Loading tab.
+#   runtime_path   Absolute path to a llama-server executable or build folder.
+#            Used for both CPU and GPU loads of this model. Empty: use Runtime settings.
+#   runtime_device Device and GPU split settings for this custom build.
+#            Omit to choose a device automatically.
 ";
 const VERSION: u32 = 2;
 
@@ -55,6 +62,10 @@ pub struct Entry {
     // empty falls back to the general `decision_mode` setting.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub decision_mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub runtime_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_device: Option<DeviceSelection>,
 }
 
 /// One of the files an entry names, each with its own sha256.
@@ -295,6 +306,15 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
         if !["", "auto", "native", "winnow"].contains(&decision_mode.as_str()) {
             return Err(format!("{label}: decision_mode must be auto, native or winnow, or empty."));
         }
+        let runtime_path = raw.runtime_path.trim().to_owned();
+        if !runtime_path.is_empty() && !Path::new(&runtime_path).is_absolute() {
+            return Err(format!("{label}: runtime_path must be empty or an absolute path to llama-server or its build folder."));
+        }
+        let runtime_device = raw.runtime_device.clone()
+            .filter(|device| !runtime_path.is_empty() && *device != DeviceSelection::default());
+        if let Some(device) = &runtime_device {
+            device.validate().map_err(|error| format!("{label}: {error}"))?;
+        }
         let (mtp, mtp_sha256) = (companion(&raw.mtp, "mtp")?, sum(&raw.mtp_sha256, "mtp_sha256")?);
         let (mmproj, mmproj_sha256) = (companion(&raw.mmproj, "mmproj")?, sum(&raw.mmproj_sha256, "mmproj_sha256")?);
         let aliases: Vec<String> = normalize_aliases(&raw.aliases).map_err(|e| format!("{label}: {e}"))?.into_iter().filter(|a| *a != name).collect();
@@ -307,7 +327,7 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
                 });
             }
         }
-        out.push(Entry { name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode });
+        out.push(Entry { name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device });
     }
     Ok(out)
 }
@@ -589,6 +609,40 @@ pub async fn decision_mode_for(state: &AppState, path: &str, fallback: &str) -> 
         .filter(|entry| !entry.decision_mode.is_empty())
         .map(|entry| entry.decision_mode.clone())
         .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub async fn apply_runtime_override(state: &AppState, settings: &mut Settings, draft: Option<&DeviceSelection>) -> Result<(), String> {
+    refresh(state).await;
+    let entry = state.library.lock().await.entry(&settings.model_path)
+        .filter(|entry| !entry.runtime_path.is_empty())
+        .map(|entry| (entry.runtime_path.clone(), entry.runtime_device.clone()));
+    if let Some((path, device)) = entry {
+        settings.runtime_path.clone_from(&path);
+        settings.cpu_runtime_path = path;
+        let selection = draft.or(device.as_ref());
+        if let Some(selection) = selection {
+            selection.apply(settings);
+        } else {
+            DeviceSelection::default().apply(settings);
+        }
+        crate::runtime::resolve_server_in(&settings.runtime_path, "this model's Library entry")?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_model_runtime_device(path: String, runtime_path: String, selection: DeviceSelection, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    set_runtime_device(state.inner(), &path, &runtime_path, selection).await
+}
+
+pub(crate) async fn set_runtime_device(state: &AppState, path: &str, runtime_path: &str, selection: DeviceSelection) -> Result<(), String> {
+    let _guard = state.lifecycle.lock().await;
+    update(state, Change::Edit, |entries| {
+        let entry = entries.iter_mut().find(|entry| entry.path == path && !runtime_path.is_empty() && entry.runtime_path == runtime_path)
+            .ok_or("This model's custom llama.cpp path changed. Check its Library entry and choose the Device again.")?;
+        entry.runtime_device = Some(selection);
+        Ok(())
+    }).await
 }
 
 /// Saves the decision mode for the model file at `path` in models.yml,

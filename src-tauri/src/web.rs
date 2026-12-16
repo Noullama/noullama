@@ -579,8 +579,9 @@ pub async fn dispatch(state: &AppState, command: &str, args: Value) -> Result<Va
             done(crate::runtime::model_memory(handle.state::<AppState>()).await)
         }
         "runtime_devices" => {
+            let model_path = opt_string(&args, &["modelPath", "model_path"])?;
             let handle = host(state)?;
-            done(crate::devices::runtime_devices(handle.state::<AppState>()).await)
+            done(crate::devices::runtime_devices(model_path, handle.state::<AppState>()).await)
         }
         "set_model_aliases" => {
             let path = string(&args, &["path"])?;
@@ -593,6 +594,13 @@ pub async fn dispatch(state: &AppState, command: &str, args: Value) -> Result<Va
             let mode = string(&args, &["mode"])?;
             let handle = host(state)?;
             done(crate::runtime::set_model_decision_mode(path, mode, handle.state::<AppState>()).await)
+        }
+        "set_model_runtime_device" => {
+            let path = string(&args, &["path"])?;
+            let runtime_path = string(&args, &["runtimePath", "runtime_path"])?;
+            let selection = typed(field(&args, &["selection"])?, "selection")?;
+            let handle = host(state)?;
+            done(crate::library::set_model_runtime_device(path, runtime_path, selection, handle.state::<AppState>()).await)
         }
         "set_instance_suffix" => {
             let id = string(&args, &["id"])?;
@@ -863,6 +871,7 @@ mod tests {
         let (state, path) = temp_state();
         for command in [
             "pick_model_file",
+            "pick_image_files",
             "reveal_model_file",
             "open_models_file",
             "open_backups_folder",

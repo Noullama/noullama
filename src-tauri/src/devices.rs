@@ -8,7 +8,7 @@
 // resolves either to the comma list in listed order, and that is what the
 // instance keeps.
 use crate::runtime::{probe_output, resolve_server, runtime_command, AppState, Settings};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 
@@ -27,8 +27,37 @@ pub const BAD_SPLIT_MODE: &str = "Split mode must be Layer or Row.";
 pub const BAD_RATIO: &str = "Split ratio takes numbers of 0 or more separated by commas, such as 3,1.";
 pub const ZERO_RATIO: &str = "Split ratio needs at least one number above 0.";
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSelection {
+    pub device: String,
+    pub split_mode: String,
+    pub tensor_split: String,
+}
+
+impl Default for DeviceSelection {
+    fn default() -> Self {
+        Self { device: String::new(), split_mode: "layer".into(), tensor_split: String::new() }
+    }
+}
+
+impl DeviceSelection {
+    pub fn apply(&self, settings: &mut Settings) {
+        settings.device.clone_from(&self.device);
+        settings.split_mode.clone_from(&self.split_mode);
+        settings.tensor_split.clone_from(&self.tensor_split);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if is_split(&self.device) {
+            validate_split_settings(&self.split_mode, &self.tensor_split)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn all_gpus_too_few(count: usize) -> String {
-    format!("All GPUs needs at least 2 GPUs, but the llama.cpp build in Runtime reports {count}. Choose another device in Loading.")
+    format!("All GPUs needs at least 2 GPUs, but the selected llama.cpp build reports {count}. Choose another device in Loading.")
 }
 
 pub fn ratio_count(gpus: usize, numbers: usize) -> String {
@@ -86,14 +115,18 @@ pub fn parse_ratio(text: &str, count: Option<usize>) -> Result<Option<Vec<f64>>,
 /// The split settings a save checks: the mode, and the ratio's numbers (its
 /// count depends on the GPUs listed at load time).
 pub fn check_split_settings(settings: &Settings) -> Result<(), String> {
-    if !SPLIT_MODES.contains(&settings.split_mode.as_str()) {
+    validate_split_settings(&settings.split_mode, &settings.tensor_split)
+}
+
+fn validate_split_settings(mode: &str, ratio: &str) -> Result<(), String> {
+    if !SPLIT_MODES.contains(&mode) {
         return Err(BAD_SPLIT_MODE.into());
     }
-    parse_ratio(&settings.tensor_split, None).map(|_| ())
+    parse_ratio(ratio, None).map(|_| ())
 }
 
 pub fn not_found(device: &str) -> String {
-    format!("Device {device} was not found: the llama.cpp build in Runtime does not report it. Choose another device in Loading.")
+    format!("Device {device} was not found: the selected llama.cpp build does not report it. Choose another device in Loading.")
 }
 
 /// One device line of `llama-server --list-devices`, such as
@@ -302,11 +335,18 @@ pub async fn listed_for(state: &AppState, settings: &Settings) -> Option<Vec<Run
     gpu_devices(state, settings).await.ok()
 }
 
-/// The load panel's "Device" options: the saved GPU runtime's devices.
+/// The load panel's "Device" options for the selected model's build.
 #[tauri::command]
-pub async fn runtime_devices(state: tauri::State<'_, AppState>) -> Result<Value, String> {
-    let settings = state.settings.lock().await.clone();
-    Ok(match gpu_devices(state.inner(), &settings).await {
+pub async fn runtime_devices(model_path: Option<String>, state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let mut settings = state.settings.lock().await.clone();
+    if let Some(path) = model_path {
+        settings.model_path = path;
+    }
+    let devices = match crate::library::apply_runtime_override(state.inner(), &mut settings, None).await {
+        Ok(()) => gpu_devices(state.inner(), &settings).await,
+        Err(error) => Err(error),
+    };
+    Ok(match devices {
         Ok(devices) => json!({ "runtime_path": settings.runtime_path, "devices": devices, "error": null }),
         Err(error) => json!({ "runtime_path": settings.runtime_path, "devices": [], "error": error }),
     })
@@ -394,7 +434,7 @@ mod tests {
     #[test]
     fn a_saved_device_that_is_not_listed_is_refused_not_replaced() {
         let one = parse_list_devices(ONE_GPU);
-        assert_eq!(choose_device(&settings("CUDA1", "/cpu/llama-server"), Some(&one)).unwrap_err(), "Device CUDA1 was not found: the llama.cpp build in Runtime does not report it. Choose another device in Loading.");
+        assert_eq!(choose_device(&settings("CUDA1", "/cpu/llama-server"), Some(&one)).unwrap_err(), "Device CUDA1 was not found: the selected llama.cpp build does not report it. Choose another device in Loading.");
         assert_eq!(choose_device(&settings("CUDA0", "/cpu/llama-server"), None).unwrap_err(), not_found("CUDA0"));
     }
 

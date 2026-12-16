@@ -457,7 +457,7 @@ fn resolved(path: &Path) -> PathBuf {
 }
 
 /// Removes superseded build folders that no loaded model runs from and no
-/// setting names. Paths are compared as written and resolved, so a symbolic
+/// Runtime setting or models.yml entry names. Paths are compared as written and resolved, so a symbolic
 /// link into a folder keeps it. Holds the lifecycle lock, so a load cannot
 /// start from a folder while it is removed.
 pub async fn sweep(state: &AppState) {
@@ -471,8 +471,16 @@ pub async fn sweep(state: &AppState) {
     }
     let _guard = state.lifecycle.lock().await;
     let settings = state.settings.lock().await.clone();
+    crate::library::refresh(state).await;
+    let model_paths: Vec<String> = {
+        let library = state.library.lock().await;
+        if library.error.is_some() {
+            return;
+        }
+        library.entries.iter().map(|entry| entry.runtime_path.clone()).collect()
+    };
     let mut used: Vec<PathBuf> = state.instances.lock().await.iter().map(|i| PathBuf::from(i.model().runtime_path)).collect();
-    for path in [&settings.runtime_path, &settings.cpu_runtime_path].into_iter().filter(|p| !p.trim().is_empty()) {
+    for path in [&settings.runtime_path, &settings.cpu_runtime_path].into_iter().chain(&model_paths).filter(|p| !p.trim().is_empty()) {
         used.push(PathBuf::from(path.trim()));
         used.push(crate::runtime::server_binary(path));
     }
@@ -624,6 +632,17 @@ mod tests {
         assert!(old_stable.exists(), "a build a loaded model runs from is kept");
         assert!(!old_nightly.exists(), "an unused replaced build is removed");
         state.instances.lock().await.clear();
+        let revision = state.library.lock().await.revision;
+        crate::library::save(&state, vec![crate::library::Entry {
+            name: "pinned".into(),
+            path: state.data_dir.join("pinned.gguf").to_string_lossy().into_owned(),
+            runtime_path: old.clone(),
+            ..Default::default()
+        }], revision).await.unwrap();
+        sweep(&state).await;
+        assert!(old_stable.exists(), "models.yml keeps the build for an unloaded model");
+        let revision = state.library.lock().await.revision;
+        crate::library::save(&state, Vec::new(), revision).await.unwrap();
         sweep(&state).await;
         assert!(!old_stable.exists(), "the replaced build is removed once nothing uses it");
         // Up to date: nothing changes and nothing is marked.

@@ -5,8 +5,25 @@ import { modelStatus, verifyingText } from './model-state.ts';
 import { visibleBanner, waitText } from './ui-state.ts';
 import { runtimeStatus } from './runtime-state.ts';
 import { authorImageSources } from './author-image.ts';
+import { duplicateQuestionCard, parseQuestionsJson, serializeQuestionCards } from './questions.ts';
 const { buildRequest, presets } = stateHelpers;
 
+test('duplicating an Easy question preserves its JSON and leaves the original independent', () => {
+  const cards = parseQuestionsJson(`{
+    "decision": {"type":"choice","instructions":{"prompt":"Pick one"},"criteria":{"yes":null,"no":"Reject"},"metadata":{"levels":[1]}},
+    "decision_copy": {"type":"noul","instructions":"Proceed?"}
+  }`);
+  const original = cards[0];
+  const copy = duplicateQuestionCard(original, cards);
+  const serialized = serializeQuestionCards([original, copy]);
+  assert.deepEqual(serialized.decision, serialized.decision_copy_2);
+  assert.notEqual(copy.id, original.id);
+  assert.notEqual(copy.choiceOptions[0].id, original.choiceOptions[0].id);
+  (copy.extraFields.metadata as { levels: number[] }).levels.push(2);
+  copy.choiceOptions[0].description = 'Accept';
+  assert.deepEqual(original.extraFields.metadata, { levels: [1] });
+  assert.equal(original.choiceOptions[0].description, '');
+});
 test('author logos use the original upload with the existing avatar as fallback', () => {
   const avatar = 'https://cdn-avatars.huggingface.co/v1/production/uploads/owner/logo.png';
   assert.deepEqual(authorImageSources(avatar), { primary: 'https://cdn-uploads.huggingface.co/production/uploads/owner/logo.png', fallback: avatar });

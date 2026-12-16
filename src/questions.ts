@@ -93,6 +93,19 @@ export function createQuestionCard(existingNames: string[]): QuestionCard {
   };
 }
 
+export function duplicateQuestionCard(card: QuestionCard, cards: QuestionCard[]): QuestionCard {
+  const names = new Set(cards.map(question => question.name.trim()));
+  const base = `${card.name.trim() || 'question'}_copy`;
+  let name = base;
+  for (let number = 2; names.has(name); number++) name = `${base}_${number}`;
+  const copy = structuredClone(card);
+  copy.id = uid('q');
+  copy.name = name;
+  copy.choiceOptions.forEach(option => { option.id = uid('opt'); });
+  copy.scoreLevels.forEach(level => { level.id = uid('lvl'); });
+  return copy;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

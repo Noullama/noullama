@@ -1,6 +1,7 @@
 import { CaretDownIcon as ChevronDown } from '@phosphor-icons/react/dist/icons/CaretDown';
 import { CaretUpIcon as ChevronUp } from '@phosphor-icons/react/dist/icons/CaretUp';
 import { TrashIcon as Trash2 } from '@phosphor-icons/react/dist/icons/Trash';
+import { CopyIcon as Copy } from '@phosphor-icons/react/dist/icons/Copy';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { SegmentedControl } from './SegmentedControl';
@@ -27,6 +28,7 @@ type Props = {
   issues: QuestionIssue[];
   onChange: (next: QuestionCard[]) => void;
   onAddQuestion: () => void;
+  onDuplicateQuestion: (index: number) => void;
 };
 
 const QUESTION_TYPES: Array<{ value: QuestionType; label: string }> = [
@@ -35,7 +37,7 @@ const QUESTION_TYPES: Array<{ value: QuestionType; label: string }> = [
   { value: 'score', label: 'Score' },
 ];
 
-export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props) {
+export function EasyQuestions({ cards, issues, onChange, onAddQuestion, onDuplicateQuestion }: Props) {
   function updateCard(id: string, patch: Partial<QuestionCard> | ((c: QuestionCard) => QuestionCard)) {
     onChange(
       cards.map(c => {
@@ -120,15 +122,26 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion }: Props)
                   </button>
                 ))}
               </SegmentedControl>
-              <button
-                type="button"
-                className="icon-button question-remove"
-                aria-label={`Remove question ${card.name || index + 1}`}
-                title="Remove question"
-                onClick={() => removeCard(card.id)}
-              >
-                <Trash2 size={15}/>
-              </button>
+              <div className="question-card-actions">
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`Duplicate question ${card.name || index + 1}`}
+                  title="Duplicate question"
+                  onClick={() => onDuplicateQuestion(index)}
+                >
+                  <Copy size={15}/>
+                </button>
+                <button
+                  type="button"
+                  className="icon-button question-remove"
+                  aria-label={`Remove question ${card.name || index + 1}`}
+                  title="Remove question"
+                  onClick={() => removeCard(card.id)}
+                >
+                  <Trash2 size={15}/>
+                </button>
+              </div>
             </div>
 
             <div className="question-field">

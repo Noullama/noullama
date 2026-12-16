@@ -21,7 +21,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 axum = "0.8"
 uuid = { version = "1", features = ["v4"] }
 argon2 = { version = "0.5", features = ["password-hash"] }
-tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-opener = "2"
 regex = "1"
 sha2 = "0.10"
@@ -37,9 +36,14 @@ sha1 = "0.10"
 serde_norway = "0.9.42"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", features = ["file_chooser", "raw_handle", "wayland"] }
+raw-window-handle = "0.6"
 dbus = "0.9"
 libloading = "0.7"
 libc = "0.2"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

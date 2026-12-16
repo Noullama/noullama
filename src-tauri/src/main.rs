@@ -27,8 +27,10 @@ fn main() {
     // WebKitGTK keeps its default DMA-BUF renderer. Forcing the shared-memory
     // path copies every frame through the CPU and makes all animation choppy.
     // A user who needs it can still set WEBKIT_DISABLE_DMABUF_RENDERER=1.
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -84,6 +86,7 @@ fn main() {
             runtime::model_memory,
             runtime::set_model_aliases,
             runtime::set_model_decision_mode,
+            library::set_model_runtime_device,
             runtime::unload_model,
             library::save_library,
             library::reload_library,
@@ -118,6 +121,7 @@ fn main() {
             presets::save_preset,
             presets::delete_preset,
             files::pick_model_file,
+            files::pick_image_files,
             files::reveal_model_file,
             updates::update_state,
             updates::set_update_prefs,

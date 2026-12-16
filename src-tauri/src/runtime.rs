@@ -1296,18 +1296,22 @@ pub fn server_binary(path: &str) -> PathBuf {
 /// managed build the folder belongs to (archives may unpack into several
 /// package folders, such as a separate CUDA runtime package).
 pub fn resolve_server(path: &str) -> Result<PathBuf, String> {
+    resolve_server_in(path, "Runtime")
+}
+
+pub(crate) fn resolve_server_in(path: &str, location: &str) -> Result<PathBuf, String> {
     let path = path.trim();
     if path.is_empty() {
-        return Err("No llama.cpp build is selected. Choose one in Runtime.".into());
+        return Err(format!("No llama.cpp build is selected. Choose one in {location}."));
     }
     let given = PathBuf::from(path);
     let meta = std::fs::metadata(&given)
-        .map_err(|_| format!("The selected llama.cpp build is missing: {path}. Choose an installed build in Runtime."))?;
+        .map_err(|_| format!("The selected llama.cpp build is missing: {path}. Choose an installed build in {location}."))?;
     if meta.is_file() {
         return Ok(given);
     }
     if !meta.is_dir() {
-        return Err(format!("{path} is not a file or folder. Choose llama-server or its folder in Runtime."));
+        return Err(format!("{path} is not a file or folder. Choose llama-server or its folder in {location}."));
     }
     let direct = given.join(SERVER_NAME);
     if direct.is_file() {
@@ -1317,9 +1321,9 @@ pub fn resolve_server(path: &str) -> Result<PathBuf, String> {
     let found = find_servers(&root);
     match found.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err(format!("No {SERVER_NAME} was found in {}. Choose llama-server or its folder in Runtime.", root.display())),
+        [] => Err(format!("No {SERVER_NAME} was found in {}. Choose llama-server or its folder in {location}.", root.display())),
         many => Err(format!(
-            "{} contains several {SERVER_NAME} files ({}). Choose one of them in Runtime.",
+            "{} contains several {SERVER_NAME} files ({}). Choose one of them in {location}.",
             root.display(),
             many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
         )),
@@ -1595,8 +1599,11 @@ pub async fn load_fit(settings: serde_json::Map<String, Value>, replace: Option<
 
 /// `load_fit` with the hardware passed in. The device comes from the same
 /// listing and rule a load uses (`listed_for`, `choose_device`).
-pub async fn load_fit_in(state: &AppState, changes: serde_json::Map<String, Value>, replace: Option<&str>, hardware: Option<&crate::hardware::Hardware>) -> Result<Value, String> {
-    let candidate = with_changes(&state.settings.lock().await.clone(), changes)?;
+pub async fn load_fit_in(state: &AppState, mut changes: serde_json::Map<String, Value>, replace: Option<&str>, hardware: Option<&crate::hardware::Hardware>) -> Result<Value, String> {
+    let draft = changes.remove("runtime_device").map(serde_json::from_value).transpose()
+        .map_err(|error| format!("Invalid model device settings: {error}"))?;
+    let mut candidate = with_changes(&state.settings.lock().await.clone(), changes)?;
+    crate::library::apply_runtime_override(state, &mut candidate, draft.as_ref()).await?;
     let listed = crate::devices::listed_for(state, &candidate).await;
     let instances = state.instances.lock().await.clone();
     let (fit, counted) = fit_for_load(&candidate, listed.as_deref(), &instances, replace, hardware)?;
@@ -1648,9 +1655,11 @@ fn fit_for_load(
         hardware.vram_bytes = None;
     }
     let mut reserved = std::collections::HashMap::<String, u64>::new();
-    let taken: Vec<(u64, bool)> = instances
+    let others = instances
         .iter()
-        .filter(|i| Some(i.id.as_str()) != replace)
+        .filter(|i| Some(i.id.as_str()) != replace);
+    let uncertain_gpu_fit = on_gpu && others.clone().any(|i| gpu_overlap_unknown(&i.settings, &settings));
+    let taken: Vec<(u64, bool)> = others
         .filter_map(|i| {
             let other_gpu = crate::devices::gpu_layers(&i.settings) != 0;
             if other_gpu && !(on_gpu && crate::devices::shares_gpu(&i.settings.device, &settings.device)) {
@@ -1671,7 +1680,24 @@ fn fit_for_load(
         }
         fit = crate::hardware::check_shares(fit, &split_gpus, &weights);
     }
+    if uncertain_gpu_fit {
+        fit.level = 0;
+        fit.label = "Uncertain";
+        fit.detail.push_str(" Another model uses a different llama.cpp build. Its GPU names could not be matched to these GPUs, so some graphics memory may be unaccounted for.");
+    }
     Ok((fit, taken.len()))
+}
+
+/// Two builds can enumerate the same physical adapter under different names.
+/// Keep unmatched reservations advisory when comparing their device lists.
+fn gpu_overlap_unknown(existing: &Settings, candidate: &Settings) -> bool {
+    if crate::devices::gpu_layers(existing) == 0 || existing.runtime_path == candidate.runtime_path {
+        return false;
+    }
+    let existing = crate::devices::split_names(&existing.device);
+    let candidate = crate::devices::split_names(&candidate.device);
+    existing.iter().any(|name| !candidate.contains(name))
+        && candidate.iter().any(|name| !existing.contains(name))
 }
 
 /// Aggregate VRAM on the candidate's GPUs, recording known per-device shares.
@@ -1869,8 +1895,13 @@ async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Opti
     }
     // Listing the GPU runtime's devices can take seconds, so it runs before
     // the lifecycle lock (usually from the cache the load panel filled).
-    let listed_with = state.settings.lock().await.clone();
-    let mut listed = crate::devices::listed_for(state, &listed_with).await;
+    let mut listed_with = state.settings.lock().await.clone();
+    let initial_runtime = crate::library::apply_runtime_override(state, &mut listed_with, None).await;
+    let mut listed = if initial_runtime.is_ok() {
+        crate::devices::listed_for(state, &listed_with).await
+    } else {
+        None
+    };
     let _guard = state.lifecycle.lock().await;
     // Rechecked under the lifecycle lock: an update may have claimed its
     // download while the device listing above ran without it.
@@ -1911,8 +1942,9 @@ async fn load_model_replacing(state: &AppState, slot: Option<u32>, replace: Opti
             return Err("This model has no built-in MTP layers. Choose an mtp- head file in Loading, or turn MTP off.".into());
         }
     }
+    crate::library::apply_runtime_override(state, &mut settings, None).await?;
     let unchanged = |a: &Settings, b: &Settings| (&a.runtime_path, &a.library_path, &a.device) == (&b.runtime_path, &b.library_path, &b.device);
-    if !unchanged(&settings, &listed_with) {
+    if initial_runtime.is_err() || !unchanged(&settings, &listed_with) {
         listed = crate::devices::listed_for(state, &settings).await;
     }
     // The instance keeps the device it was loaded on, never the empty default
@@ -2724,6 +2756,7 @@ pub async fn crowded_load_warning(replace: Option<String>, state: tauri::State<'
 /// or force fit on, so a reload stops before it ejects the instance it replaces.
 pub async fn crowded_warning_in(state: &AppState, replace: Option<String>) -> Result<Option<Value>, String> {
     let mut settings = state.settings.lock().await.clone();
+    crate::library::apply_runtime_override(state, &mut settings, None).await?;
     let listed = crate::devices::listed_for(state, &settings).await;
     settings.device = crate::devices::choose_device(&settings, listed.as_deref())?;
     if settings.hide_crowded_load_warning || settings.allow_force_fit { return Ok(None); }
@@ -4028,7 +4061,7 @@ mod tests {
         }
         assert_eq!(load_model_in(&state, None).await.unwrap_err(), "Device CPU needs a CPU runtime. Choose or download one under CPU runtime in Runtime.");
         state.settings.lock().await.device = "CUDA1".into();
-        assert_eq!(load_model_in(&state, None).await.unwrap_err(), "Device CUDA1 was not found: the llama.cpp build in Runtime does not report it. Choose another device in Loading.");
+        assert_eq!(load_model_in(&state, None).await.unwrap_err(), "Device CUDA1 was not found: the selected llama.cpp build does not report it. Choose another device in Loading.");
         // A GPU runtime that cannot list its devices finds none of them either.
         let broken = fake_runtime(&base, "broken-runtime", "#!/bin/sh\nexit 1\n");
         {
@@ -4088,6 +4121,83 @@ mod tests {
         remove_once_released(&base).await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_runtime_from_yaml_controls_device_probe_and_launch() {
+        let base = std::env::temp_dir().join(format!("noullama-model-runtime-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(base.clone()).unwrap();
+        let global = listing_runtime(&base, "global-runtime", GPU_LIST);
+        let custom = listing_runtime(&base.join("custom-runtime"), "llama-server", "Available devices:\n  CUDA1: Custom GPU (200 MiB, 190 MiB free)\n");
+        let vulkan = listing_runtime(&base, "vulkan-runtime", "Available devices:\n  Vulkan0: Other GPU (200 MiB, 190 MiB free)\n");
+        let model = base.join("custom.gguf");
+        let vulkan_model = base.join("vulkan.gguf");
+        let other = base.join("other.gguf");
+        for path in [&model, &vulkan_model, &other] {
+            std::fs::write(path, "test").unwrap();
+        }
+        let custom_path = custom.parent().unwrap().to_str().unwrap();
+        let model_path = model.to_str().unwrap();
+        let vulkan_path = vulkan.to_str().unwrap();
+        let vulkan_model_path = vulkan_model.to_str().unwrap();
+        crate::library::refresh(&state).await;
+        let revision = state.library.lock().await.revision;
+        crate::library::save(&state, vec![crate::library::Entry {
+            name: "custom".into(),
+            path: model_path.into(),
+            runtime_path: custom_path.into(),
+            ..Default::default()
+        }, crate::library::Entry {
+            name: "vulkan".into(),
+            path: vulkan_model_path.into(),
+            runtime_path: vulkan_path.into(),
+            ..Default::default()
+        }], revision).await.unwrap();
+        let selection = |device: &str| crate::devices::DeviceSelection { device: device.into(), ..Default::default() };
+        crate::library::set_runtime_device(&state, vulkan_model_path, vulkan_path, selection("Vulkan0")).await.unwrap();
+        assert!(crate::library::set_runtime_device(&state, vulkan_model_path, custom_path, selection("CPU")).await.is_err());
+        assert!(crate::library::set_runtime_device(&state, model_path, custom_path, crate::devices::DeviceSelection {
+            device: crate::devices::ALL_GPUS.into(),
+            tensor_split: "0,0".into(),
+            ..Default::default()
+        }).await.unwrap_err().contains(crate::devices::ZERO_RATIO));
+        assert!(std::fs::read_to_string(crate::library::file_path(&base)).unwrap().contains("  runtime_path: "));
+        let state = AppState::new(base.clone()).unwrap();
+        {
+            let mut settings = state.settings.lock().await;
+            settings.runtime_path = global.to_string_lossy().into_owned();
+            settings.model_path = model_path.into();
+            settings.device = "CUDA0".into();
+            settings.runtime_port = 26000 + (uuid::Uuid::new_v4().as_u128() % 6000) as u16;
+            settings.allow_force_fit = true;
+        }
+        let gpu_id = load_model_in(&state, None).await.unwrap();
+        assert_eq!(flag(&launched_args(&state, &custom).await, "--device"), Some("CUDA1"));
+        unload(&state, &gpu_id).await.unwrap();
+        std::fs::remove_file(format!("{}.args", custom.display())).unwrap();
+
+        crate::library::set_runtime_device(&state, model_path, custom_path, selection("CPU")).await.unwrap();
+        let cpu_id = load_model_in(&state, None).await.unwrap();
+        assert_eq!(flag(&launched_args(&state, &custom).await, "--device"), Some("none"));
+        unload(&state, &cpu_id).await.unwrap();
+
+        state.settings.lock().await.model_path = vulkan_model_path.into();
+        let vulkan_id = load_model_in(&state, None).await.unwrap();
+        assert_eq!(flag(&launched_args(&state, &vulkan).await, "--device"), Some("Vulkan0"));
+        unload(&state, &vulkan_id).await.unwrap();
+        std::fs::remove_file(&vulkan).unwrap();
+        assert!(crowded_warning_in(&state, None).await.unwrap_err().contains("this model's Library entry"));
+        assert!(load_model_in(&state, None).await.unwrap_err().contains("this model's Library entry"));
+
+        state.settings.lock().await.model_path = other.to_string_lossy().into_owned();
+        load_model_in(&state, None).await.unwrap();
+        assert_eq!(flag(&launched_args(&state, &global).await, "--device"), Some("CUDA0"));
+        let saved = state.settings.lock().await.clone();
+        assert_eq!(saved.runtime_path, global.to_string_lossy());
+        assert_eq!(saved.device, "CUDA0");
+        state.shutdown().await;
+        remove_once_released(&base).await;
+    }
+
     /// A still-loading instance holds graphics memory on its own GPU only.
     #[tokio::test]
     async fn loading_instances_reserve_vram_only_on_their_own_gpu() {
@@ -4099,13 +4209,24 @@ mod tests {
         let on = |device: &str| Settings { model_path: model.to_string_lossy().into_owned(), gpu_layers: 99, context_size: 65_536, device: device.into(), ..Settings::default() };
         let card = || Some(vec![("CUDA0".to_owned(), 2u64 << 30, 0u64)]);
         let no_ram = || panic!("a full GPU load reads no RAM");
-        *state.settings.lock().await = on("CUDA0");
+        *state.settings.lock().await = Settings { runtime_path: "/cuda/llama-server".into(), ..on("CUDA0") };
+        let cuda = state.settings.lock().await.clone();
         let loading = insert_test_instance(&state, &on("CUDA0").model_path, false).await;
         let loaded = state.instances.lock().await.clone();
         assert!(load_memory_risk_with(&on("CUDA0"), std::iter::empty(), (None, 0), no_ram, card).await.is_none());
-        let same = load_memory_risk_with(&on("CUDA0"), loaded.iter(), (None, 0), no_ram, card).await;
+        let same = load_memory_risk_with(&cuda, loaded.iter(), (None, 0), no_ram, card).await;
         assert!(same.is_some_and(|reason| reason.contains("available VRAM")));
         assert!(load_memory_risk_with(&on("CUDA1"), loaded.iter(), (None, 0), no_ram, card).await.is_none());
+        let vulkan = Settings { runtime_path: "/vulkan/llama-server".into(), ..on("Vulkan0") };
+        let devices = crate::devices::parse_list_devices("Available devices:\n  Vulkan0: Test GPU (2048 MiB, 2048 MiB free)");
+        let hw = machine(64 * 1024, Some(2048));
+        let (fit, counted) = fit_for_load(&vulkan, Some(&devices), &loaded, None, Some(&hw)).unwrap();
+        assert_eq!((fit.label, counted), ("Uncertain", 0));
+        assert!(fit.detail.contains("GPU names could not be matched"));
+        let (reloading, _) = fit_for_load(&vulkan, Some(&devices), &loaded, Some(&loading.id), Some(&hw)).unwrap();
+        assert_ne!(reloading.label, "Uncertain");
+        let vulkan_card = || Some(vec![("Vulkan0".to_owned(), 2u64 << 30, 0)]);
+        assert!(load_memory_risk_with(&vulkan, loaded.iter(), (None, 0), no_ram, vulkan_card).await.is_none());
         // Once ready it is in the live reading instead.
         set_test_ready(&loading, true);
         assert!(load_memory_risk_with(&on("CUDA0"), loaded.iter(), (None, 0), no_ram, card).await.is_none());

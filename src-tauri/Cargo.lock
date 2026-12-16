@@ -60,6 +60,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ashpd"
+version = "0.13.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb8421aaa9644a5faf26735f258b669b15f063313ef8f8e2bdb28912a1a6f111"
+dependencies = [
+ "enumflags2",
+ "futures-channel",
+ "futures-util",
+ "getrandom 0.4.3",
+ "raw-window-handle",
+ "serde",
+ "serde_repr",
+ "tokio",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "zbus",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2416,6 +2436,7 @@ name = "noullama"
 version = "0.6.4"
 dependencies = [
  "argon2",
+ "ashpd",
  "axum",
  "base64 0.22.1",
  "dbus",
@@ -2424,6 +2445,7 @@ dependencies = [
  "image",
  "libc",
  "libloading",
+ "raw-window-handle",
  "regex",
  "reqwest 0.12.28",
  "semver",
@@ -4608,6 +4630,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -5759,6 +5782,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

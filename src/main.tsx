@@ -11,7 +11,7 @@ import { createRoot } from 'react-dom/client';
 import { backendConnected, invoke, isTauri, isWebUi, listen, openUrl, WEB_DISABLED_EVENT, WEB_RESTORED_EVENT } from './backend';
 import { Toggle } from './Toggle';
 import { ModelDetails, type MemoryUse } from './ModelDetails';
-import { ImageAttachments, MAX_TOTAL_BYTES, readImages, type Attachment } from './ImageAttachments';
+import { ImageAttachments, MAX_TOTAL_BYTES, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
 import { PulseIcon as Activity } from '@phosphor-icons/react/dist/icons/Pulse';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { DownloadSimpleIcon as ArrowDownToLine } from '@phosphor-icons/react/dist/icons/DownloadSimple';
@@ -54,7 +54,7 @@ import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 import { ArrowCircleUpIcon as CircleArrowUp } from '@phosphor-icons/react/dist/icons/ArrowCircleUp';
 import { buildRequest, convertState, presets } from './presets';
 import { EasyQuestions, CleanPlus } from './EasyQuestions';
-import { createQuestionCard, parseQuestionsJson, serializeQuestionCards, validateQuestionCards, validateQuestionsObject, type QuestionCard } from './questions';
+import { createQuestionCard, duplicateQuestionCard, parseQuestionsJson, serializeQuestionCards, validateQuestionCards, validateQuestionsObject, type QuestionCard } from './questions';
 import { QuitDialog } from './QuitDialog';
 import { DeletePresetDialog } from './DeletePresetDialog';
 import { DiscardPresetDialog } from './DiscardPresetDialog';
@@ -64,7 +64,7 @@ import { ModelAliases, ModelRouting, type Route as ApiRoute } from './ModelNames
 import { InstanceCard } from './InstanceCard';
 import { Select } from './Select';
 import { Toast } from './Toast';
-import { Library, SHA_CHECKS, type Companion, type LibraryEntry, type LibraryState } from './Library';
+import { Library, SHA_CHECKS, type Companion, type DeviceSelection, type LibraryEntry, type LibraryState } from './Library';
 import { UpdatesDialog, type UpdateView } from './UpdatesDialog';
 import { SidebarTabs } from './SidebarTabs';
 import { NumberField } from './NumberField';
@@ -118,6 +118,9 @@ const defaultSettings: Settings = { runtime_path: '', model_path: '', mmproj_pat
 // keep_context is the default a new instance starts with; loaded instances
 // have their own switch, so it is not compared for Reload.
 const LOAD_FIELDS = ['model_path', 'mmproj_path', 'mtp', 'mtp_path', 'context_size', 'gpu_layers', 'device', 'split_mode', 'tensor_split', 'keep_context'] as const;
+const MODEL_DEVICE_FIELDS = ['device', 'split_mode', 'tensor_split'] as const;
+const defaultModelDevice: DeviceSelection = { device: '', split_mode: 'layer', tensor_split: '' };
+type ModelDeviceDraft = { runtimePath: string; selection: DeviceSelection };
 // Decision mode: stored value, UI label, hint under the segmented control.
 const DECISION_MODES = [
   ['auto', 'Auto', 'Recommended. Picks Non-native model or Built-in for each model file, so you usually don\'t need to change it.'],
@@ -189,6 +192,7 @@ function App() {
   // Unsaved Decision mode choice, keyed by the model it was chosen for: it is
   // saved into that model's models.yml entry by Save settings / a load.
   const [decisionModeDraft, setDecisionModeDraft] = useState<Record<string, string>>({});
+  const [modelDeviceDrafts, setModelDeviceDrafts] = useState<Record<string, ModelDeviceDraft>>({});
   const [savingGroup, setSavingGroup] = useState(false);
   // The load panel's fit badge for its current values: the fit and how many
   // loaded instances it sets memory aside for, or why there is none.
@@ -222,6 +226,8 @@ function App() {
   const setContent = stateDraft.set;
   const [stateMode, setStateMode] = useState<'text' | 'json'>('text');
   const [images, setImages] = useState<Attachment[]>([]);
+  const currentImages = useRef(images);
+  const imageClearCount = useRef(0);
   const [dropping, setDropping] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // `replace`: the loaded instance the interrupted load was reloading, so Eject-and-retry reloads it too.
@@ -433,14 +439,23 @@ function App() {
     if (runtimeFormDirty && unchanged(RUNTIME_FIELDS)) setRuntimeFormDirty(false);
   }, [settings, savedKey, loadDirty, runtimeFormDirty, savingGroup]);
   useEffect(() => { if (snapshot) setDownloadDir(snapshot.settings.download_dir); }, [snapshot?.settings.download_dir]);
-  // Read when the Loading tab is shown and whenever the saved GPU runtime
-  // changes; the backend keeps the list until the runtime changes.
-  const deviceKey = savedSettings ? `${savedSettings.runtime_path}\n${savedSettings.library_path}` : null;
+  const modelEntry = snapshot?.library?.entries.find(entry => entry.path === settings.model_path);
+  const modelRuntime = modelEntry?.runtime_path || '';
+  const modelDeviceDraft = modelDeviceDrafts[settings.model_path];
+  const deviceSettings = modelRuntime
+    ? (modelDeviceDraft?.runtimePath === modelRuntime ? modelDeviceDraft.selection : modelEntry?.runtime_device) ?? defaultModelDevice
+    : settings;
+  const changedModelDevices = Object.entries(modelDeviceDrafts).filter(([path, draft]) => {
+    const entry = snapshot?.library?.entries.find(row => row.path === path);
+    return entry?.runtime_path === draft.runtimePath
+      && MODEL_DEVICE_FIELDS.some(key => draft.selection[key] !== (entry.runtime_device ?? defaultModelDevice)[key]);
+  });
+  const deviceKey = savedSettings ? JSON.stringify([settings.model_path, modelRuntime || savedSettings.runtime_path, savedSettings.library_path]) : null;
   useEffect(() => {
     if (!desktop || tab !== 'loading' || deviceKey === null) return;
     let live = true;
     setDeviceList(current => current?.key === deviceKey ? current : null);
-    invoke<{ devices: RuntimeDevice[]; error: string | null }>('runtime_devices')
+    invoke<{ devices: RuntimeDevice[]; error: string | null }>('runtime_devices', { modelPath: settings.model_path })
       .then(list => { if (live) setDeviceList({ key: deviceKey, devices: list.devices, error: list.error }); })
       .catch(e => { if (live) setDeviceList({ key: deviceKey, devices: [], error: errorText(e) }); });
     return () => { live = false; };
@@ -572,6 +587,18 @@ function App() {
     }
     setSettings(s => ({ ...s, [key]: value })); if (isLoadField(key)) setLoadDirty(true); else setRuntimeFormDirty(true);
   }
+  function editDevice(key: keyof DeviceSelection, value: string) {
+    if (!modelRuntime) {
+      edit(key, value);
+      return;
+    }
+    const path = settings.model_path;
+    setModelDeviceDrafts(current => {
+      const draft = current[path];
+      const selection = draft?.runtimePath === modelRuntime ? draft.selection : modelEntry?.runtime_device ?? defaultModelDevice;
+      return { ...current, [path]: { runtimePath: modelRuntime, selection: { ...selection, [key]: value } } };
+    });
+  }
   const isProjector = (path: string) => basename(path).toLowerCase().includes('mmproj');
   const folder = (path: string) => path.replace(/[\\/][^\\/]*$/, '');
   // A projector or MTP head belongs to the model in the same folder; switching models drops one that does not.
@@ -585,13 +612,30 @@ function App() {
     edit('mtp', on);
     edit('mtp_path', on && !selectedMtp.built_in ? mtpHead : '');
   }
+  function replaceImages(next: Attachment[]) {
+    currentImages.current = next;
+    setImages(next);
+  }
+  function clearImages() {
+    imageClearCount.current += 1;
+    replaceImages([]);
+  }
+  async function readAndAddImages(read: () => Promise<Attachment[]>) {
+    const clearCount = imageClearCount.current;
+    const added = await read();
+    if (!added.length || clearCount !== imageClearCount.current) return;
+    const next = [...currentImages.current, ...added];
+    const total = next.reduce((sum, image) => sum + image.bytes, 0);
+    if (total > MAX_TOTAL_BYTES) throw new Error('These images add up to more than 60 MB. Remove some or use smaller files.');
+    replaceImages(next);
+  }
   function addImages(files: File[]) {
-    if (!files.length) return;
-    readImages(files).then(added => {
-      const total = [...images, ...added].reduce((sum, image) => sum + image.bytes, 0);
-      if (total > MAX_TOTAL_BYTES) throw new Error('These images add up to more than 60 MB. Remove some or use smaller files.');
-      setImages(current => [...current, ...added]);
-    }).catch(e => setNotice({ text: errorText(e), error: true }));
+    if (files.length) void readAndAddImages(() => readImages(files)).catch(e => setNotice({ text: errorText(e), error: true }));
+  }
+  function pickImages() {
+    void action('pick-images', () => readAndAddImages(async () =>
+      readPickedImages(await invoke<PickedImage[]>('pick_image_files'))
+    ));
   }
   // Each save sends only its own group; the backend applies it over the
   // settings saved at that moment, so unsaved edits in the other place are
@@ -616,6 +660,10 @@ function App() {
     // entry; only a choice differing from the saved one writes.
     const drafts = Object.entries(decisionModeDraft);
     let wrote = false;
+    for (const [path, { runtimePath, selection }] of changedModelDevices) {
+      await invoke('set_model_runtime_device', { path, runtimePath, selection });
+      wrote = true;
+    }
     for (const [path, mode] of drafts) {
       const savedMode = (snapshot?.library?.entries ?? []).find(entry => entry.path === path)?.decision_mode || savedSettings?.decision_mode || 'auto';
       if (mode !== savedMode) {
@@ -624,6 +672,15 @@ function App() {
       }
     }
     if (wrote) await refresh();
+    if (changedModelDevices.length) {
+      setModelDeviceDrafts(current => {
+        const next = { ...current };
+        for (const [path, draft] of changedModelDevices) {
+          if (next[path] === draft) delete next[path];
+        }
+        return next;
+      });
+    }
     // Clear only the entries still holding the modes just saved: a choice
     // made for any model while the save ran must survive it.
     if (drafts.length) {
@@ -693,7 +750,10 @@ function App() {
   }
   function addEasyQuestion() {
     const card = createQuestionCard(questionCards.map(c => c.name.trim()));
-    updateEasyQuestions([...questionCards, card]);
+    insertEasyQuestion(card, questionCards.length);
+  }
+  function insertEasyQuestion(card: QuestionCard, index: number) {
+    updateEasyQuestions([...questionCards.slice(0, index), card, ...questionCards.slice(index)]);
     requestAnimationFrame(() => {
       const el = document.getElementById(`question-card-${card.id}`);
       if (!el) return;
@@ -928,7 +988,7 @@ function App() {
   // An instance's settings.device is the device it was loaded on. On the CPU
   // it ran the CPU runtime with 0 GPU layers, so those are what compare.
   const deviceListed = deviceList?.key === deviceKey ? deviceList.devices : [];
-  const device = deviceChoice(settings.device, deviceList?.key === deviceKey ? deviceList.devices : null);
+  const device = deviceChoice(deviceSettings.device, deviceList?.key === deviceKey ? deviceList.devices : null);
   const saved = savedSettings ?? defaultSettings;
   // The decision mode the panel shows: the unsaved choice for this file, else
   // the mode saved on its models.yml entry, else the general setting.
@@ -938,17 +998,18 @@ function App() {
   // model is selected now; switching models alone never makes the panel dirty
   // (the selection itself is saved opportunistically by Save and by loads).
   const decisionModeDirty = Object.entries(decisionModeDraft).some(([path, mode]) => mode !== ((snapshot?.library?.entries ?? []).find(entry => entry.path === path)?.decision_mode || saved.decision_mode));
-  const loadPanelDirty = decisionModeDirty || (savedSettings
+  const loadPanelDirty = decisionModeDirty || changedModelDevices.length > 0 || (savedSettings
     ? LOAD_FIELDS.some(key => key !== 'model_path' && settings[key] !== savedSettings[key])
     : loadDirty);
-  const savedCpuRuntime = saved.cpu_runtime_path.trim() ? saved.cpu_runtime_path : !settings.device.trim() ? saved.runtime_path : '';
+  const savedGpuRuntime = modelRuntime || saved.runtime_path;
+  const savedCpuRuntime = modelRuntime || (saved.cpu_runtime_path.trim() ? saved.cpu_runtime_path : !settings.device.trim() ? saved.runtime_path : '');
   const differsFrom = (instance: Instance) => instance.path === settings.model_path && (
     (['mmproj_path', 'mtp', 'mtp_path', 'context_size'] as const).some(key => settings[key] !== instance.settings[key])
     || effectiveDecisionMode !== instance.settings.decision_mode
     || (instance.settings.device !== CPU_DEVICE && settings.gpu_layers !== instance.settings.gpu_layers)
     || (device.effective !== null && device.effective !== instance.settings.device)
-    || (isSplit(instance.settings.device) && (settings.split_mode !== instance.settings.split_mode || settings.tensor_split.trim() !== instance.settings.tensor_split.trim()))
-    || (instance.settings.device === CPU_DEVICE ? savedCpuRuntime : saved.runtime_path) !== instance.runtime_path
+    || (isSplit(instance.settings.device) && (deviceSettings.split_mode !== instance.settings.split_mode || deviceSettings.tensor_split.trim() !== instance.settings.tensor_split.trim()))
+    || (instance.settings.device === CPU_DEVICE ? savedCpuRuntime : savedGpuRuntime) !== instance.runtime_path
     || saved.library_path !== instance.settings.library_path);
   const reloadSelected = !!selectedInstance && differsFrom(selectedInstance);
   // The panel's load: a reload of the picked instance, or a fresh load.
@@ -957,8 +1018,11 @@ function App() {
   // device the load would use and the instance this load replaces. Typing
   // waits for a pause, one request runs at a time, and the badge keeps its
   // last result until the new one arrives.
-  const fitArgs = JSON.stringify({ settings: pick(settings, LOAD_FIELDS), replace: replaceOnLoad });
-  const fitContext = `${savedKey}\n${instances.map(i => i.id).join(',')}\n${!!snapshot?.hardware}`;
+  const fitArgs = JSON.stringify({
+    settings: { ...pick(settings, LOAD_FIELDS), ...(modelRuntime && { runtime_device: deviceSettings }) },
+    replace: replaceOnLoad,
+  });
+  const fitContext = `${savedKey}\n${modelRuntime}\n${instances.map(i => i.id).join(',')}\n${!!snapshot?.hardware}`;
   useEffect(() => {
     if (!desktop) return;
     if (!settings.model_path) { fitRequests.current?.cancel(); setPanelFit(null); return; }
@@ -983,22 +1047,22 @@ function App() {
   const loadErrors = snapshot?.load_errors ?? [];
   const hardware = snapshot?.hardware ?? null;
   // An instance on Device CPU ran the CPU runtime, so that is the selection it is compared with.
-  const chosenRuntime = runtimeStatus(selectedInstance?.settings.device === CPU_DEVICE ? (settings.cpu_runtime_path.trim() ? settings.cpu_runtime_path : settings.runtime_path) : settings.runtime_path, selectedInstance?.runtime_path ?? null, !!selectedInstance, snapshot?.data_dir ?? '');
+  const chosenRuntime = runtimeStatus(modelRuntime || (selectedInstance?.settings.device === CPU_DEVICE ? (settings.cpu_runtime_path.trim() ? settings.cpu_runtime_path : settings.runtime_path) : settings.runtime_path), selectedInstance?.runtime_path ?? null, !!selectedInstance, snapshot?.data_dir ?? '');
   const runtimeName = (path: string) => { const r = runtimeStatus(path, null, false, snapshot?.data_dir ?? ''); return path ? `${r.source} · ${r.name}` : r.name; };
   // The build a load uses: the saved one.
-  const loadRuntime = runtimeName(savedSettings?.runtime_path ?? '');
-  const listError = deviceList?.key === deviceKey && deviceList.error ? `The llama.cpp build in Runtime could not list its devices (${deviceList.error}).` : '';
+  const loadRuntimePath = device.effective === CPU_DEVICE ? savedCpuRuntime : savedGpuRuntime;
+  const listError = deviceList?.key === deviceKey && deviceList.error ? `The selected llama.cpp build could not list its devices (${deviceList.error}).` : '';
   // The Device row's live state; the static explanation is its description.
   // A split runs on 2 or more GPUs; its ratio has one number per GPU.
   const splitting = !!device.split && device.split.gpus.length >= 2;
-  const splitRatioError = splitting ? ratioError(settings.tensor_split, device.split!.gpus.length) : null;
-  const splitModeError = splitting && !SPLIT_MODES.some(([mode]) => mode === settings.split_mode);
+  const splitRatioError = splitting ? ratioError(deviceSettings.tensor_split, device.split!.gpus.length) : null;
+  const splitModeError = splitting && !SPLIT_MODES.some(([mode]) => mode === deviceSettings.split_mode);
   // A split that cannot load as set blocks the load buttons.
   const splitBlocked = !!device.split && (device.effective === null || !!device.problem || !!splitRatioError || splitModeError);
   const deviceStatus: { tone: Tone; text: string } | null = device.effective === null ? { tone: 'pending', text: 'Checking which devices the llama.cpp build reports…' }
     : device.problem ? { tone: 'error', text: device.problem }
     : device.split ? { tone: 'info', text: `Splits the model across ${device.split.label}.` }
-    : device.missing ? { tone: 'error', text: `${settings.device} was not found: the llama.cpp build in Runtime does not report it. Loads are refused until you choose another device.` }
+    : device.missing ? { tone: 'error', text: `${deviceSettings.device} was not found in the selected llama.cpp build. Choose another device to load.` }
     : device.effective === CPU_DEVICE
       ? savedCpuRuntime.trim() ? { tone: 'info', text: `Runs on the CPU runtime (${runtimeName(savedCpuRuntime)}) with GPU layers 0.` } : { tone: 'warn', text: 'Device CPU needs a CPU runtime. Choose or download one under CPU runtime in Runtime.' }
       : null;
@@ -1164,7 +1228,7 @@ function App() {
             <PlaygroundSubscriber store={stateDraft}>{content => {
               const jsonError = validateDraft(content);
               return <>
-            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { if (value !== stateDraft.get()) { setContent(value); setPresetDirty(true); } }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); setPresetDirty(true); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onRemove={index => { setImages(current => current.filter((_, i) => i !== index)); }}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setPresetDirty(true); setImages([]); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
+            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={value => { if (value !== stateDraft.get()) { setContent(value); setPresetDirty(true); } }}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => { setContent(e.target.value); setPresetDirty(true); }}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onPick={tauriDesktop ? pickImages : undefined} onRemove={index => { replaceImages(currentImages.current.filter((_, i) => i !== index)); }} disabled={isBusy('pick-images')}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); setPresetDirty(true); clearImages(); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
             <Reveal open={jsonError || !ready} swapKey={String(!!jsonError)}>{(jsonError || !ready) && <p className="run-hint">{jsonError ? <span className="invalid">{jsonError}</span> : 'Load a model to run a decision.'}</p>}</Reveal>
               </>;
             }}</PlaygroundSubscriber>
@@ -1176,7 +1240,7 @@ function App() {
             <h2>Run settings</h2>
             <div className="rail-top-grid"><div className="rail-section rail-model"><div className="rail-label">Model</div>{instances.length ? <Select label="Playground model" value={activeInstance?.id ?? ''} options={instances.map(i => ({ value: i.id, label: `${apiName(i)}${i.slot > 1 ? ` · instance ${i.slot}` : ''}${i.ready ? '' : ' (loading)'}` }))} onChange={setPlayModel}/> : <p className="rail-note">No model loaded. Load one in <button type="button" className="ghost inline" onClick={() => setTab('loading')}>Loading</button>.</p>}<Reveal open={activeInstance && exampleFor(activeInstance)} className="rail-note-reveal">{activeInstance && exampleFor(activeInstance) && <p className="rail-note">In the local API, send <code>"model": "{exampleFor(activeInstance)}"</code>.</p>}</Reveal></div>
             <div className="rail-section"><KeepContext on={!!activeInstance && keepsContext(activeInstance)} entries={playContext.entries} lastFlushed={playContext.last_flushed} scope={instances.length > 1 && activeInstance ? `for ${apiName(activeInstance)}` : undefined} disabled={!desktop || !activeInstance} onToggle={on => { if (activeInstance) void toggleKeepContext(activeInstance.id, on); }} onClear={() => { if (activeInstance) void clearContext(activeInstance.id); }}/></div></div><div className="rail-section"><div className="rail-label">Preset</div><div className="preset-chips">{presets.map((p, i) => { const Icon = icons[i]; return <button key={p.id} className={`preset-chip ${p.id === preset ? 'selected' : ''}`} aria-pressed={p.id === preset} title={p.subtitle} {...busyButton(isBusy('preset'))} onClick={() => choosePreset(p.id)}><Icon size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.title}</button>; })}{savedPresets.map(p => <span className={`preset-chip saved ${p.id === preset ? 'selected' : ''}`} key={p.id}><button aria-pressed={p.id === preset} {...busyButton(isBusy('preset'))} onClick={() => choosePreset(p.id)}><FileJson size={15} weight={p.id === preset ? 'fill' : 'duotone'}/>{p.name}</button><button className="icon-button small chip-remove" aria-label={`Delete preset ${p.name}`} title={`Delete ${p.name}`} {...busyButton(isBusy('preset'))} onClick={() => setPresetToDelete(p)}><X size={13}/></button></span>)}</div><Reveal open swapKey={preset}><p className="rail-note">{presets.find(p => p.id === preset)?.subtitle ?? (preset.startsWith('saved-') ? 'Custom preset' : 'Custom questions')}</p></Reveal></div>
-            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions</span><div className="heading-actions"><SegmentedControl label="Questions format"><button type="button" className={questionsMode === 'easy' ? 'on' : ''} aria-pressed={questionsMode === 'easy'} onClick={() => switchQuestionsMode('easy')}>Easy</button><button type="button" className={questionsMode === 'json' ? 'on' : ''} aria-pressed={questionsMode === 'json'} onClick={() => switchQuestionsMode('json')}>JSON</button></SegmentedControl>{questionsMode === 'easy' ? <button type="button" className="ghost compact" onClick={addEasyQuestion}><CleanPlus size={14}/> Add</button> : <button type="button" className="ghost compact" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button>}<button type="button" className="icon-button" aria-label="Copy questions" disabled={questionsMode === 'easy' && (!easyCanSerialize || questionCards.length === 0)} onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div>{questionsMode === 'easy' ? <EasyQuestions cards={questionCards} issues={easyQuestionIssues} onChange={updateEasyQuestions} onAddQuestion={addEasyQuestion}/> : <JsonEditor label="Questions JSON" value={questions} onChange={value => { if (value !== questions) { setQuestions(value); setPresetDirty(true); } }}/>}<div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/><span className="editor-footer-text" title={questionError || undefined}>{questionError ? (questionsMode === 'easy' ? (questionCards.length === 0 ? 'Add a question' : questionError) : `Check JSON: ${questionError}`) : `${questionValidation.count} ${questionValidation.count === 1 ? 'question' : 'questions'}`}</span></span><form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} disabled={isBusy('preset')} value={presetName} onChange={e => { setPresetName(e.target.value); setPresetDirty(true); }}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !!questionError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form></div></section>
+            <section className="question-panel"><div className="rail-heading"><span className="rail-label">Questions</span><div className="heading-actions"><SegmentedControl label="Questions format"><button type="button" className={questionsMode === 'easy' ? 'on' : ''} aria-pressed={questionsMode === 'easy'} onClick={() => switchQuestionsMode('easy')}>Easy</button><button type="button" className={questionsMode === 'json' ? 'on' : ''} aria-pressed={questionsMode === 'json'} onClick={() => switchQuestionsMode('json')}>JSON</button></SegmentedControl>{questionsMode === 'easy' ? <button type="button" className="ghost compact" onClick={addEasyQuestion}><CleanPlus size={14}/> Add</button> : <button type="button" className="ghost compact" onClick={() => { try { setQuestions(pretty(JSON.parse(questions))); } catch (e) { setNotice({ text: errorText(e), error: true }); } }}>Format</button>}<button type="button" className="icon-button" aria-label="Copy questions" disabled={questionsMode === 'easy' && (!easyCanSerialize || questionCards.length === 0)} onClick={() => copy(questions, 'questions')}>{copied === 'questions' ? <Check size={14} weight="bold"/> : <Copy size={14}/>}</button></div></div>{questionsMode === 'easy' ? <EasyQuestions cards={questionCards} issues={easyQuestionIssues} onChange={updateEasyQuestions} onAddQuestion={addEasyQuestion} onDuplicateQuestion={index => insertEasyQuestion(duplicateQuestionCard(questionCards[index], questionCards), index + 1)}/> : <JsonEditor label="Questions JSON" value={questions} onChange={value => { if (value !== questions) { setQuestions(value); setPresetDirty(true); } }}/>}<div className="editor-footer"><span className={questionError ? 'invalid' : 'valid'}><span className={`status-dot ${questionError ? 'red' : 'green'}`}/><span className="editor-footer-text" title={questionError || undefined}>{questionError ? (questionsMode === 'easy' ? (questionCards.length === 0 ? 'Add a question' : questionError) : `Check JSON: ${questionError}`) : `${questionValidation.count} ${questionValidation.count === 1 ? 'question' : 'questions'}`}</span></span><form className="preset-save" onSubmit={e => { e.preventDefault(); saveCustom(); }}><input aria-label="Custom preset name" placeholder="Preset name" maxLength={80} disabled={isBusy('preset')} value={presetName} onChange={e => { setPresetName(e.target.value); setPresetDirty(true); }}/><PlaygroundValidation store={stateDraft} validate={validateDraft}>{jsonError => <button className="secondary compact" {...busyButton(isBusy('preset'), !!jsonError || !!questionError || !presetName.trim())}><Save size={13}/>{preset.startsWith('saved-') ? 'Save changes' : 'Save preset'}</button>}</PlaygroundValidation></form></div></section>
             </aside>
         </div>}
         {tab === 'models' && <>
@@ -1354,14 +1418,14 @@ function App() {
               </SettingRow>
             </SettingSection>
             <SettingSection title="Hardware">
-              <SettingRow label="Device" wide description="Where each instance runs: one device, or split across GPUs."
-                control={<Select label="Device" value={device.value} disabled={device.effective === null} options={device.options} onChange={value => edit('device', value === CHOOSE_GPUS ? chosenGpus(device.split ? device.split.gpus : device.effective && device.effective !== CPU_DEVICE ? [device.effective] : [], deviceListed) : value)}/>}
+              <SettingRow label="Device" wide description={modelRuntime ? "Saved for this model in models.yml." : "Where each instance runs: one device, or split across GPUs."}
+                control={<Select label="Device" value={device.value} disabled={device.effective === null} options={device.options} onChange={value => editDevice('device', value === CHOOSE_GPUS ? chosenGpus(device.split ? device.split.gpus : device.effective && device.effective !== CPU_DEVICE ? [device.effective] : [], deviceListed) : value)}/>}
                 statusKey={JSON.stringify([!!listError, deviceStatus?.tone])} status={(deviceStatus || listError) && <>{listError && <StatusNote tone="warn">{listError}</StatusNote>}{deviceStatus && <StatusNote tone={deviceStatus.tone}>{deviceStatus.text}</StatusNote>}</>}/>
               <Reveal open={device.value === CHOOSE_GPUS && device.canSplit}>{device.value === CHOOSE_GPUS && device.canSplit && <SettingRow label="GPUs" description="Choose 2 or more.">
                 <div className="api-key-models" role="group" aria-label="GPUs to split across">
                   {deviceListed.map(gpu => {
                     const checked = !!device.split?.gpus.includes(gpu.name);
-                    return <div className="api-key-model-group" key={gpu.name}><button type="button" role="checkbox" aria-checked={checked} className="api-key-model" onClick={() => edit('device', toggleGpu(settings.device, gpu.name, deviceListed))}>
+                    return <div className="api-key-model-group" key={gpu.name}><button type="button" role="checkbox" aria-checked={checked} className="api-key-model" onClick={() => editDevice('device', toggleGpu(deviceSettings.device, gpu.name, deviceListed))}>
                       <span className="checkbox-mark" aria-hidden="true"/>
                       <span>{deviceLabel(gpu).label} <small>{deviceLabel(gpu).detail}</small></span>
                     </button></div>;
@@ -1371,10 +1435,10 @@ function App() {
               <Reveal open={splitting}>{splitting && <SettingRow label="Split mode" description="How the model is divided between the GPUs."
                 more="Layer gives each GPU whole layers and suits most setups. Row splits each layer across the GPUs, which can help with fast links between them. Passed as --split-mode."
                 status={splitModeError && <StatusNote tone="error">Choose Layer or Row.</StatusNote>}
-                control={<SegmentedControl label="Split mode">{SPLIT_MODES.map(([value, label]) => <button key={value} type="button" className={settings.split_mode === value ? 'on' : ''} aria-pressed={settings.split_mode === value} onClick={() => edit('split_mode', value)}>{label}</button>)}</SegmentedControl>}/>}</Reveal>
+                control={<SegmentedControl label="Split mode">{SPLIT_MODES.map(([value, label]) => <button key={value} type="button" className={deviceSettings.split_mode === value ? 'on' : ''} aria-pressed={deviceSettings.split_mode === value} onClick={() => editDevice('split_mode', value)}>{label}</button>)}</SegmentedControl>}/>}</Reveal>
               <Reveal open={splitting}>{splitting && <SettingRow label="Split ratio" htmlFor="load-split-ratio" description="Empty shares by free memory."
                 more={`One number per GPU, in the listed order (${device.split!.gpus.join(', ')}). For example 3,1 puts three quarters on the first. Passed as --tensor-split.`}
-                control={<input id="load-split-ratio" placeholder="Auto" value={settings.tensor_split} aria-invalid={!!splitRatioError} onChange={e => edit('tensor_split', e.target.value)}/>}
+                control={<input id="load-split-ratio" placeholder="Auto" value={deviceSettings.tensor_split} aria-invalid={!!splitRatioError} onChange={e => editDevice('tensor_split', e.target.value)}/>}
                 status={splitRatioError && <StatusNote tone="error">{splitRatioError}</StatusNote>}/>}</Reveal>
               <SettingRow label="GPU layers" description="0 runs on the CPU. 99 puts every layer that fits on the GPU."
                 control={<NumberField label="GPU layers" min={-1} value={settings.gpu_layers} onChange={value => edit('gpu_layers', value)}/>}
@@ -1389,9 +1453,9 @@ function App() {
                 control={<Toggle label={settings.keep_context ? 'On' : 'Off'} ariaLabel="Keep context for new loads" checked={settings.keep_context} onChange={on => edit('keep_context', on)}/>}/>
             </SettingSection>
             <SettingSection title="Runtime">
-              <SettingRow label="llama.cpp build" wide description={<>The build and shared-library folders saved on the Runtime tab. <button type="button" className="ghost inline" onClick={() => setTab('runtime')}>Change in Runtime</button></>}
-                control={<span className="value-box" title={savedSettings?.runtime_path || undefined}><code>{loadRuntime}</code></span>}
-                status={runtimeFormDirty && <StatusNote tone="warn">The Runtime tab has unsaved changes. Loads use the saved build and shared-library folders until you save them there.</StatusNote>}/>
+              <SettingRow label="llama.cpp build" wide description={<>{modelRuntime ? 'This model uses its own build from models.yml.' : 'This model uses the default build from Runtime.'} {settings.model_path && <button type="button" className="ghost inline" onClick={() => setTab('library')}>Edit model path in Library</button>}</>}
+                control={<span className="value-box" title={loadRuntimePath || undefined}><code>{runtimeName(loadRuntimePath)}</code></span>}
+                status={runtimeFormDirty && <StatusNote tone="warn">The Runtime tab has unsaved changes. Loads use the saved Runtime settings.</StatusNote>}/>
             </SettingSection>
           </div></section>
           <Reveal open={runtimeUpdating}>{runtimeUpdating && <div className="notice error runtime-update-note"><span>Updating llama.cpp — this should be fast. Loading is paused until the download finishes.</span><button type="button" className="secondary compact" onClick={() => setTab('runtime')}>Automatic update settings</button></div>}</Reveal>
