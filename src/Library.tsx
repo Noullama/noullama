@@ -2,7 +2,7 @@ import { Reveal } from './Reveal';
 import { busyButton, useDelayedPending } from './busy-button';
 import { LibraryList, type LibraryScroll } from './LibraryList';
 import { equalJson } from './refresh-state';
-import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { ArchiveIcon as ArchiveRestore } from '@phosphor-icons/react/dist/icons/Archive';
 import { FileCodeIcon as FileCog } from '@phosphor-icons/react/dist/icons/FileCode';
@@ -19,7 +19,7 @@ import { ComboInput } from './Select';
 
 // One entry of models.yml, as the editor holds it.
 export type DeviceSelection = { device: string; split_mode: string; tensor_split: string };
-export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string; decision_mode?: string; runtime_path?: string; runtime_device?: DeviceSelection };
+export type LibraryEntry = { name: string; aliases: string[]; path: string; account: string; repo?: string; sha256: string; mtp: string; mtp_sha256: string; mmproj: string; mmproj_sha256: string; decision_mode?: string; runtime_path?: string; runtime_device?: DeviceSelection };
 export type Slot = 'model' | 'mtp' | 'mmproj';
 type FileStatus = { missing: boolean; hashing: boolean; mismatch: string | null };
 // As the backend reports it: the entry plus what it found about each file.
@@ -31,7 +31,7 @@ export type LibraryState = { entries: LibraryRow[]; error: string | null; revisi
 
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const stemOf = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.gguf$/i, '');
-const strip = ({ name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '', decision_mode: decision_mode ?? '', runtime_path: runtime_path ?? '', runtime_device });
+const strip = ({ name, aliases, path, account, repo, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device }: LibraryEntry): LibraryEntry => ({ name, aliases, path, account, repo: repo ?? '', sha256, mtp: mtp ?? '', mtp_sha256: mtp_sha256 ?? '', mmproj: mmproj ?? '', mmproj_sha256: mmproj_sha256 ?? '', decision_mode: decision_mode ?? '', runtime_path: runtime_path ?? '', runtime_device });
 const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, '');
 const same = (a: LibraryEntry[], b: LibraryEntry[]) => JSON.stringify(a.map(strip)) === JSON.stringify(b.map(strip));
 
@@ -68,6 +68,7 @@ type Props = {
   library: LibraryState | null; loadedPaths: string[]; companions: Companion[]; desktop: boolean; inDesktopApp: boolean; scrollPosition: React.RefObject<LibraryScroll>;
   // The Hub repository each model was downloaded from by the Hub tab, by path.
   hubRepos: Record<string, string>; onOpenHub: (repo: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
   onSave: (entries: LibraryEntry[], revision: number) => Promise<void>;
   onReload: () => Promise<void>; onOpenFile: () => Promise<void>; onOpenBackups: () => Promise<void>;
   onRecordSha: (path: string, slot: Slot) => Promise<void>; onBrowse: () => Promise<string | null>;
@@ -87,6 +88,8 @@ const LibraryCard = memo(function LibraryCard({
   pending: string | null; run: (name: string, task: () => Promise<void>) => Promise<void>;
 } & Pick<Props, 'onBrowse' | 'onRecordSha' | 'onError' | 'onOpenHub'>) {
       const account = entry.account || authorFromPath(entry.path);
+      const repo = entry.repo?.trim();
+      const repository = repo ? (entry.account.trim() ? `${entry.account.trim()}/${repo}` : null) : hubRepo;
       return <section className={`panel library-entry${row?.status.model.missing ? ' missing-model' : ''}`}>
         <div className="library-head">
           <AuthorLogo author={account || null} size={36}/>
@@ -98,16 +101,14 @@ const LibraryCard = memo(function LibraryCard({
             {row && Object.values(row.status).some(s => s.hashing) && <span className="chip"><RefreshCw className="spin" size={12}/>Checking sha256</span>}
             {row && Object.values(row.status).some(s => s.mismatch) && <span className="chip warning" title="A file no longer matches its recorded sha256">sha256 changed</span>}
           </span>
-          {hubRepo && <button type="button" className="secondary compact hub-link" title={`Open ${hubRepo} in the Hub`} aria-label={`Open ${hubRepo} in the Hub`} onClick={() => onOpenHub(hubRepo)}><HuggingFaceLogo size={14}/>Hub</button>}
+          {repository && <button type="button" className="secondary compact hub-link" title={`Open ${repository} in the Hub`} aria-label={`Open ${repository} in the Hub`} onClick={() => onOpenHub(repository)}><HuggingFaceLogo size={14}/>Hub</button>}
           <button className="icon-button" aria-label={`Remove ${entry.name} from models.yml`} title="Remove from models.yml (the file stays on disk)" onClick={() => remove(entry.id)}><Trash2 size={15}/></button>
         </div>
         <div className="library-fields">
           <label>Aliases<AliasInput label={`Aliases of ${entry.name}`} aliases={entry.aliases} onChange={aliases => edit(entry.id, { aliases })}/></label>
           <label>File<div className="file-input-row"><input aria-label={`Path of ${entry.name}`} value={entry.path} onChange={e => edit(entry.id, { path: e.target.value })}/><button type="button" className="secondary" disabled={!inDesktopApp} onClick={() => void run('browse', async () => { const path = await onBrowse(); if (path) edit(entry.id, { path, account: entry.account || authorFromPath(path) || '' }); })}><FolderOpen size={14}/>Browse</button></div></label>
           <label>Hugging Face account<ComboInput label={`Account of ${entry.name}`} options={accounts} placeholder={authorFromPath(entry.path) ?? 'For the avatar, such as LiquidAI'} value={entry.account} maxLength={96} onChange={account => edit(entry.id, { account })}/></label>
-          <div className="library-sha"><span className="field-label">sha256</span>
-            <ShaRow label={entry.name} sum={entry.sha256} status={row?.status.model} canRecord={!!row && !row.status.model.missing} blocked={!desktop ? 'Needs the desktop app' : null} pending={pending === `sha:${entry.id}:model`} onRecord={() => void run(`sha:${entry.id}:model`, () => onRecordSha(entry.path, 'model'))} onClear={() => edit(entry.id, { sha256: '' })} onError={onError}/>
-          </div>
+          <label>Hugging Face repository<input aria-label={`Repository of ${entry.name}`} placeholder="e.g. d1-3B-GGUF" value={entry.repo ?? ''} maxLength={96} onChange={e => edit(entry.id, { repo: e.target.value })}/></label>
           {(['mtp', 'mmproj'] as const).map(slot => {
             const listed = row?.[slot] ?? '';
             const options = () => {
@@ -124,6 +125,9 @@ const LibraryCard = memo(function LibraryCard({
             </div>;
           })}
           <label>llama.cpp path<input aria-label={`llama.cpp path for ${entry.name}`} placeholder="Use Runtime settings" title="Absolute path to llama-server or its build folder" value={entry.runtime_path ?? ''} onChange={e => edit(entry.id, { runtime_path: e.target.value })}/></label>
+          <div className="library-sha"><span className="field-label">sha256</span>
+            <ShaRow label={entry.name} sum={entry.sha256} status={row?.status.model} canRecord={!!row && !row.status.model.missing} blocked={!desktop ? 'Needs the desktop app' : null} pending={pending === `sha:${entry.id}:model`} onRecord={() => void run(`sha:${entry.id}:model`, () => onRecordSha(entry.path, 'model'))} onClear={() => edit(entry.id, { sha256: '' })} onError={onError}/>
+          </div>
         </div>
       </section>;
 });
@@ -131,7 +135,7 @@ const LibraryCard = memo(function LibraryCard({
 // The Library tab: every model in models.yml, editable field by field. Saving
 // writes the file (backing up the old one); edits made in a text editor show
 // up here as soon as they are saved.
-export const Library = memo(function Library({ library, loadedPaths, companions, desktop, inDesktopApp, scrollPosition, hubRepos, onSave, onReload, onOpenFile, onOpenBackups, onRecordSha, onBrowse, onError, onOpenHub }: Props) {
+export const Library = memo(function Library({ library, loadedPaths, companions, desktop, inDesktopApp, scrollPosition, hubRepos, onDirtyChange, onSave, onReload, onOpenFile, onOpenBackups, onRecordSha, onBrowse, onError, onOpenHub }: Props) {
   // Start from the loaded file, so the first frame already shows the models
   // instead of the empty state collapsing away after an effect fills them in.
   const nextId = useRef(0);
@@ -164,6 +168,8 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
     return result;
   }, [companions]);
   const dirty = !!base && !same(draft, base.entries);
+  useLayoutEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+  useLayoutEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   // Take the file's newest contents whenever there is nothing unsaved to lose.
   const latest = useMemo(() => JSON.stringify(rows.map(strip)), [rows]);
   useEffect(() => {
@@ -235,7 +241,7 @@ export const Library = memo(function Library({ library, loadedPaths, companions,
           run={run} onBrowse={onBrowse} onRecordSha={onRecordSha} onError={onError} onOpenHub={onOpenHub}/>;
       }}/>
     </LibraryDirty.Provider>
-    <div className={`save-bar ${dirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={String(dirty)}>{dirty ? 'Unsaved changes to models.yml. Saving backs up the current file first.' : 'models.yml is up to date. Edits made in a text editor appear here when saved.'}</Reveal><div className="save-actions"><Reveal open={dirty} className="inline-reveal">{dirty && <button className="ghost" onClick={discard}>Discard</button>}</Reveal><button className={dirty ? 'primary' : 'secondary'} {...busyButton(!!pending, !dirty || !desktop, pending === 'save')} onClick={save}><Save size={14}/>Save models.yml</button></div></div>
+    <div data-save-prompt className={`save-bar ${dirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={String(dirty)}>{dirty ? 'Unsaved changes to models.yml. Saving backs up the current file first.' : 'models.yml is up to date. Edits made in a text editor appear here when saved.'}</Reveal><div className="save-actions"><Reveal open={dirty} className="inline-reveal">{dirty && <button className="ghost" onClick={discard}>Discard</button>}</Reveal><button data-save-action className={dirty ? 'primary' : 'secondary'} {...busyButton(!!pending, !dirty || !desktop, pending === 'save')} onClick={save}><Save size={14}/>Save models.yml</button></div></div>
   </div>;
 });
 

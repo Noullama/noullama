@@ -276,7 +276,7 @@ fn decision_kind(model: &Value) -> &'static str {
     }
 }
 
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     let parts: Vec<_> = repo.split('/').collect();
     parts.len() == 2
         && !repo.starts_with('-')
@@ -997,7 +997,7 @@ pub async fn inspect_model(
     gpu_layers: Option<i32>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Value, String> {
-    let model = metadata(&state, &repo).await?;
+    let model = metadata(&state, &repo).await.map_err(|error| format!("Could not open {repo}. {error}"))?;
     let settings = state.settings.lock().await.clone();
     let files = inspection_files(
         &model,

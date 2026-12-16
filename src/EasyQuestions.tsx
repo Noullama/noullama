@@ -1,7 +1,6 @@
 import { CaretDownIcon as ChevronDown } from '@phosphor-icons/react/dist/icons/CaretDown';
 import { CaretUpIcon as ChevronUp } from '@phosphor-icons/react/dist/icons/CaretUp';
 import { TrashIcon as Trash2 } from '@phosphor-icons/react/dist/icons/Trash';
-import { CopyIcon as Copy } from '@phosphor-icons/react/dist/icons/Copy';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { SegmentedControl } from './SegmentedControl';
@@ -130,7 +129,11 @@ export function EasyQuestions({ cards, issues, onChange, onAddQuestion, onDuplic
                   title="Duplicate question"
                   onClick={() => onDuplicateQuestion(index)}
                 >
-                  <Copy size={15}/>
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" aria-hidden="true">
+                    <path d="M10.5 2H3.25A1.25 1.25 0 0 0 2 3.25v7.25"/>
+                    <rect x="5" y="5" width="9" height="9" rx="1.5"/>
+                    <path d="M9.5 7.5v4m-2-2h4"/>
+                  </svg>
                 </button>
                 <button
                   type="button"

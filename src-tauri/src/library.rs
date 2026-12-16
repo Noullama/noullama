@@ -29,7 +29,8 @@ const HEADER: &str = "\
 #            \"model\", exactly as written.
 #   aliases  More names that reach the same model.
 #   path     Absolute path to the .gguf file.
-#   account  Hugging Face account the avatar comes from, such as LiquidAI.
+#   account  Hugging Face account for the avatar and repository owner.
+#   repo     Hugging Face repository name under account. Optional.
 #   sha256   Checksum of the file. Filled in automatically; see Settings.
 #   mtp      Absolute path to the model's MTP head, if it has a separate one.
 #            Empty: Noullama looks for a fitting head in the model's folder.
@@ -53,6 +54,8 @@ pub struct Entry {
     pub aliases: Vec<String>,
     pub path: String,
     pub account: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repo: String,
     pub sha256: String,
     pub mtp: String,
     pub mtp_sha256: String,
@@ -285,6 +288,15 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
         if account.len() > 96 || !account.chars().all(valid_account_char) {
             return Err(format!("{label}: the account can use letters, digits and _ . - only."));
         }
+        let repo = raw.repo.trim().to_owned();
+        if !repo.is_empty() {
+            if account.is_empty() {
+                return Err(format!("{label}: enter a Hugging Face account for the repository."));
+            }
+            if repo.len() > 96 || !crate::hub::valid_repo(&format!("{account}/{repo}")) {
+                return Err(format!("{label}: enter the Hugging Face repository name by itself, such as d1-3B-GGUF."));
+            }
+        }
         let sum = |value: &str, field: &str| {
             let value = value.trim().to_lowercase();
             if value.is_empty() || (value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())) {
@@ -327,7 +339,7 @@ pub fn validate(entries: &[Entry]) -> Result<Vec<Entry>, String> {
                 });
             }
         }
-        out.push(Entry { name, aliases, path, account, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device });
+        out.push(Entry { name, aliases, path, account, repo, sha256, mtp, mtp_sha256, mmproj, mmproj_sha256, decision_mode, runtime_path, runtime_device });
     }
     Ok(out)
 }
@@ -1097,6 +1109,18 @@ mod tests {
 
     fn entry(name: &str, path: &str) -> Entry {
         Entry { name: name.into(), path: path.into(), ..Entry::default() }
+    }
+
+    #[test]
+    fn library_repository_uses_the_account_and_round_trips_in_yaml() {
+        let mut model = entry("m", "/m/a.gguf");
+        assert!(parse(&render(&[model.clone()]).unwrap()).unwrap()[0].repo.is_empty());
+        model.repo = "d1-3B-GGUF".into();
+        assert!(validate(&[model.clone()]).is_err());
+        model.account = "LiquidAI".into();
+        assert_eq!(parse(&render(&[model.clone()]).unwrap()).unwrap(), vec![model.clone()]);
+        model.repo = "owner/model".into();
+        assert!(validate(&[model]).is_err());
     }
 
     #[test]

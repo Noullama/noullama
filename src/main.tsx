@@ -6,7 +6,7 @@ import { SegmentedControl } from './SegmentedControl';
 import { ApiKeys } from './ApiKeys';
 import { PendingActions, equalJson, retainEqual, retainSnapshotSections, shouldScanModels, usePageVisible } from './refresh-state';
 import { MemoryWarningDialog, type CrowdedWarning } from './MemoryWarningDialog';
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { backendConnected, invoke, isTauri, isWebUi, listen, openUrl, WEB_DISABLED_EVENT, WEB_RESTORED_EVENT } from './backend';
 import { Toggle } from './Toggle';
@@ -182,15 +182,19 @@ function PlaygroundValidation({ store, validate, children }: {
 const noInstances: Instance[] = [];
 
 function App() {
-  const [selectedTab, setTab] = useState('playground');
+  const [selectedTab, setSelectedTab] = useState('playground');
   const tab = useDeferredValue(selectedTab);
+  const [libraryDirty, setLibraryDirty] = useState(false);
+  const navigation = useRef({ tab, dirty: false });
+  const saveShake = useRef<Animation | null>(null);
+  const [saveReminder, setSaveReminder] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [settings, setSettings] = useState<Settings>(defaultSettings);
   // Unsaved edits on the Runtime tab, and in the Loading tab's load panel.
   const [runtimeFormDirty, setRuntimeFormDirty] = useState(false);
   const [loadDirty, setLoadDirty] = useState(false);
   // Unsaved Decision mode choice, keyed by the model it was chosen for: it is
-  // saved into that model's models.yml entry by Save settings / a load.
+  // saved into that model's models.yml entry by Save settings.
   const [decisionModeDraft, setDecisionModeDraft] = useState<Record<string, string>>({});
   const [modelDeviceDrafts, setModelDeviceDrafts] = useState<Record<string, ModelDeviceDraft>>({});
   const [savingGroup, setSavingGroup] = useState(false);
@@ -697,6 +701,42 @@ function App() {
     }
   };
   const saveRuntimeSettings = () => saveGroup(RUNTIME_FIELDS);
+  function discardLoadSettings() {
+    if (!savedSettings) return;
+    setSettings(current => ({ ...current, ...pick(savedSettings, LOAD_FIELDS) }));
+    setDecisionModeDraft({});
+    setModelDeviceDrafts({});
+    setLoadDirty(false);
+  }
+  function discardRuntimeSettings() {
+    if (!savedSettings) return;
+    setSettings(current => ({ ...current, ...pick(savedSettings, RUNTIME_FIELDS) }));
+    setRuntimeFormDirty(false);
+  }
+  function remindToSave() {
+    setSaveReminder(count => count + 1);
+    const prompt = document.querySelector<HTMLElement>('main [data-save-prompt]');
+    if (!prompt) return;
+    const bounds = prompt.getBoundingClientRect();
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight) prompt.scrollIntoView({ block: 'nearest' });
+    saveShake.current?.cancel();
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      saveShake.current = prompt.animate(
+        [0, -8, 8, -5, 5, 0].map(x => ({ transform: `translateX(${x}px)` })),
+        { duration: 320, easing: 'ease-in-out' },
+      );
+    }
+    prompt.querySelector<HTMLElement>('[data-save-action]')?.focus({ preventScroll: true });
+  }
+  function setTab(next: string) {
+    if (next === navigation.current.tab) return true;
+    if (navigation.current.dirty) {
+      remindToSave();
+      return false;
+    }
+    setSelectedTab(next);
+    return true;
+  }
   async function run() {
     await action('decide', async () => {
       const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: images.map(image => image.url) } : {}) };
@@ -838,7 +878,7 @@ function App() {
     onRecordSha: (path: string, slot: string) => libraryCommand('record_sha256', { path, slot }),
     onBrowse: () => invoke<string | null>('pick_model_file'),
     onError: copyError,
-    onOpenHub: (repo: string) => { setTab('hub'); void openRepoRef.current(repo); },
+    onOpenHub: (repo: string) => { void openRepoRef.current(repo, true); },
   }), [desktop]);
   async function eject(id: string) { await action(`eject:${id}`, async () => { await invoke('unload_model', { id }); }); }
   async function dismissLoadError(id: string) { if (desktop) { await invoke('dismiss_load_error', { id }).catch(() => {}); await refresh().catch(() => {}); } }
@@ -855,7 +895,7 @@ function App() {
     if (!tauriDesktop) { setNotice({ text: 'Choosing a file is in the desktop app only. Type the path instead.', error: true }); return; }
     await action('browse', async () => {
       const path = await invoke<string | null>('pick_model_file');
-      if (path && openTab) setTab(openTab);
+      if (path && openTab && !setTab(openTab)) return;
       if (path && field === 'model_path') selectModel(path);
       else if (path && field === 'mtp_path') { edit('mtp_path', path); edit('mtp', true); }
       else if (path) edit(field, path);
@@ -874,15 +914,22 @@ function App() {
   }, [inspection]);
   // The newest request wins: opening another repository while one is still
   // being read (from the Hub list or a Library Hub button) replaces it.
-  async function openRepo(id: string) {
+  async function openRepo(id: string, fromLibrary = false) {
     if (!desktop) { setNotice({ text: 'Launch the desktop app with npm run desktop to use the local backend.', error: true }); return; }
+    if (fromLibrary && navigation.current.dirty) { remindToSave(); return; }
     const request = ++inspectRequest.current;
+    setNotice(null);
     const timer = window.setTimeout(() => { if (request === inspectRequest.current) setInspecting(true); }, busyDelay);
     try {
       const next = await invoke<Inspection>('inspect_model', { contextSize: settings.context_size, gpuLayers: settings.gpu_layers, repo: id });
-      if (request === inspectRequest.current) setInspection(next);
+      if (request === inspectRequest.current) {
+        if (!fromLibrary || setTab('hub')) setInspection(next);
+      }
     } catch (e) {
-      if (request === inspectRequest.current) setNotice({ text: errorText(e), error: true });
+      if (request === inspectRequest.current) {
+        if (!fromLibrary) setInspection(null);
+        setNotice({ text: errorText(e), error: true });
+      }
     } finally {
       window.clearTimeout(timer);
       if (request === inspectRequest.current) setInspecting(false);
@@ -916,9 +963,9 @@ function App() {
   // dialog. The new instance becomes the Playground's model unless another
   // loaded model is already chosen there.
   async function loadSelected({ replace = null, ejectOther }: { replace?: string | null; ejectOther?: string } = {}) {
+    if (loadPanelDirty) { remindToSave(); return; }
     if (splitBlocked) return;
     await action('start', async () => {
-      await saveLoadSettings();
       if (ejectOther) await invoke('unload_model', { id: ejectOther });
       // The instance being reloaded is unloaded first, so the check leaves it out.
       const warning = await invoke<CrowdedWarning | null>('crowded_load_warning', { replace });
@@ -995,12 +1042,21 @@ function App() {
   const savedDecisionMode = (snapshot?.library?.entries ?? []).find(entry => entry.path === settings.model_path)?.decision_mode || saved.decision_mode;
   const effectiveDecisionMode = decisionModeDraft[settings.model_path] ?? savedDecisionMode;
   // A pending choice counts against its own model's saved mode, whichever
-  // model is selected now; switching models alone never makes the panel dirty
-  // (the selection itself is saved opportunistically by Save and by loads).
+  // model is selected now.
   const decisionModeDirty = Object.entries(decisionModeDraft).some(([path, mode]) => mode !== ((snapshot?.library?.entries ?? []).find(entry => entry.path === path)?.decision_mode || saved.decision_mode));
   const loadPanelDirty = decisionModeDirty || changedModelDevices.length > 0 || (savedSettings
-    ? LOAD_FIELDS.some(key => key !== 'model_path' && settings[key] !== savedSettings[key])
+    ? LOAD_FIELDS.some(key => settings[key] !== savedSettings[key])
     : loadDirty);
+  const downloadDirDirty = !!snapshot && downloadDir !== snapshot.settings.download_dir;
+  const browserSignInDirty = !!snapshot && tauriDesktop
+    && (webUsername !== (snapshot.web_username || 'noullama') || !!webPassword);
+  const tabDirty = (tab === 'library' && libraryDirty) || (tab === 'loading' && loadPanelDirty)
+    || (tab === 'runtime' && runtimeFormDirty) || (tab === 'models' && downloadDirDirty)
+    || (tab === 'settings' && browserSignInDirty);
+  useLayoutEffect(() => {
+    navigation.current = { tab, dirty: tabDirty };
+    if (!tabDirty) setSaveReminder(0);
+  }, [tab, tabDirty]);
   const savedGpuRuntime = modelRuntime || saved.runtime_path;
   const savedCpuRuntime = modelRuntime || (saved.cpu_runtime_path.trim() ? saved.cpu_runtime_path : !settings.device.trim() ? saved.runtime_path : '');
   const differsFrom = (instance: Instance) => instance.path === settings.model_path && (
@@ -1210,12 +1266,13 @@ function App() {
         </div>
         {instances.length > 0 && <ul className="sidebar-loaded" aria-label="Loaded models">{instances.map(instance => <li key={instance.id}>
           <span className={`status-dot ${instance.ready ? 'green' : 'amber'}`} title={instance.ready ? 'Ready' : 'Loading'}/>
-          <button type="button" className="sidebar-loaded-name" title={`${apiName(instance)}: ${instance.path}`} onClick={() => { setPlayModel(instance.id); setTab('loading'); }}>{apiName(instance)}</button>
+          <button type="button" className="sidebar-loaded-name" title={`${apiName(instance)}: ${instance.path}`} onClick={() => { if (setTab('loading')) setPlayModel(instance.id); }}>{apiName(instance)}</button>
           <button type="button" className="icon-button" aria-label={`Eject ${apiName(instance)}`} title={`Eject ${apiName(instance)}`} {...busyButton(isBusy(`eject:${instance.id}`))} onClick={() => void eject(instance.id)}><Unplug size={14}/></button>
         </li>)}</ul>}
       </div>
     </aside>
     <main>
+      <span className="sr-only" role="status">{saveReminder > 0 && <span key={saveReminder}>Save or discard your changes first.</span>}</span>
       <div className={`page-content page-${tab}${selectedTab !== tab ? ' page-leaving' : ''}`}>
         <header className="page-heading">
           <div><h1>{pageTitle}</h1><p>{pageSubtitle}</p></div>
@@ -1244,11 +1301,11 @@ function App() {
             </aside>
         </div>}
         {tab === 'models' && <>
-          {modelFiles.length > 0 && <><div className="section-heading"><h2>On your machine</h2><span>{modelFiles.length} {modelFiles.length === 1 ? 'model' : 'models'}</span></div><div className="model-list">{modelFiles.map(model => { const hasProjector = localModels.some(file => isProjector(file.path) && folder(file.path) === folder(model.path)); return <div key={model.path} className={`local-model-entry${model.path === settings.model_path ? ' selected' : ''}`}><button className="model-row" onClick={() => { selectModel(model.path); setTab('loading'); }}><AuthorLogo author={accountFor(model.path)}/><span><strong>{nameFor(model.path) ?? model.name}</strong><small>{nameFor(model.path) && nameFor(model.path) !== model.name.replace(/\.gguf$/i, '') ? `${model.name} / ` : ''}{(model.size / 1e9).toFixed(2)} GB / <code>{model.path}</code></small></span>{hasProjector && <span className="chip" title="A multimodal projector is in the same folder. Turn it on in Loading.">Vision available</span>}{model.mtp && <span className="chip" title="This model has MTP layers, or a matching MTP head is in the same folder. Turn it on in Loading.">MTP available</span>}{model.decision === 'winnow-v1' && <span className="chip" title="No built-in decision support, so Decision mode Auto reads it as a non-native model.">Non-native model</span>}{model.decision == null && (libraryEntries.find(entry => entry.path === model.path)?.decision_mode || saved.decision_mode) === 'auto' && <span className="chip warning" title="No built-in decision support, and Noullama doesn't know how to prompt this model. Loading it will fail unless you set Decision mode in Loading.">Not a decision model</span>}{aliasesFor(model.path).length > 0 && <span className="chip" title={`API aliases: ${aliasesFor(model.path).join(', ')}`}>{aliasesFor(model.path).length === 1 ? aliasesFor(model.path)[0] : `${aliasesFor(model.path).length} aliases`}</span>}<span className={`pill model-choice${model.path === settings.model_path ? ' selected-badge' : ''}`}><span className="selection-mark"><Check size={14} weight="bold"/></span>{instances.filter(i => i.path === model.path).length > 1 ? `${instances.filter(i => i.path === model.path).length} loaded` : instances.some(i => i.path === model.path) ? 'Loaded' : model.path === settings.model_path ? 'Selected' : 'Select'}</span></button><button className="icon-button reveal-file" aria-label={`API names for ${model.name}`} title="API names" aria-expanded={aliasEditors.includes(model.path)} onClick={() => setAliasEditors(open => open.includes(model.path) ? open.filter(p => p !== model.path) : [...open, model.path])}><Tags size={18} weight="fill"/></button><CopyButton className="reveal-file" value={model.path} label={`Copy path of ${model.name}`} size={18} weight="fill" onError={copyError}/><button className="icon-button reveal-file" aria-label={`Show ${model.name} in folder`} title="Show in folder" {...busyButton(isBusy('reveal'), !tauriDesktop)} onClick={() => revealFile(model.path)}><FolderOpen size={18} weight="fill"/></button><Reveal open={aliasEditors.includes(model.path)} className="model-alias-reveal">{aliasEditors.includes(model.path) && <div className="row-aliases"><ModelAliases path={model.path} aliases={aliasesFor(model.path)} routes={routes} disabled={!desktop} onSave={saveAliases} onError={copyError}/></div>}</Reveal></div>; })}</div></>}
+          {modelFiles.length > 0 && <><div className="section-heading"><h2>On your machine</h2><span>{modelFiles.length} {modelFiles.length === 1 ? 'model' : 'models'}</span></div><div className="model-list">{modelFiles.map(model => { const hasProjector = localModels.some(file => isProjector(file.path) && folder(file.path) === folder(model.path)); return <div key={model.path} className={`local-model-entry${model.path === settings.model_path ? ' selected' : ''}`}><button className="model-row" onClick={() => { if (setTab('loading')) selectModel(model.path); }}><AuthorLogo author={accountFor(model.path)}/><span><strong>{nameFor(model.path) ?? model.name}</strong><small>{nameFor(model.path) && nameFor(model.path) !== model.name.replace(/\.gguf$/i, '') ? `${model.name} / ` : ''}{(model.size / 1e9).toFixed(2)} GB / <code>{model.path}</code></small></span>{hasProjector && <span className="chip" title="A multimodal projector is in the same folder. Turn it on in Loading.">Vision available</span>}{model.mtp && <span className="chip" title="This model has MTP layers, or a matching MTP head is in the same folder. Turn it on in Loading.">MTP available</span>}{model.decision === 'winnow-v1' && <span className="chip" title="No built-in decision support, so Decision mode Auto reads it as a non-native model.">Non-native model</span>}{model.decision == null && (libraryEntries.find(entry => entry.path === model.path)?.decision_mode || saved.decision_mode) === 'auto' && <span className="chip warning" title="No built-in decision support, and Noullama doesn't know how to prompt this model. Loading it will fail unless you set Decision mode in Loading.">Not a decision model</span>}{aliasesFor(model.path).length > 0 && <span className="chip" title={`API aliases: ${aliasesFor(model.path).join(', ')}`}>{aliasesFor(model.path).length === 1 ? aliasesFor(model.path)[0] : `${aliasesFor(model.path).length} aliases`}</span>}<span className={`pill model-choice${model.path === settings.model_path ? ' selected-badge' : ''}`}><span className="selection-mark"><Check size={14} weight="bold"/></span>{instances.filter(i => i.path === model.path).length > 1 ? `${instances.filter(i => i.path === model.path).length} loaded` : instances.some(i => i.path === model.path) ? 'Loaded' : model.path === settings.model_path ? 'Selected' : 'Select'}</span></button><button className="icon-button reveal-file" aria-label={`API names for ${model.name}`} title="API names" aria-expanded={aliasEditors.includes(model.path)} onClick={() => setAliasEditors(open => open.includes(model.path) ? open.filter(p => p !== model.path) : [...open, model.path])}><Tags size={18} weight="fill"/></button><CopyButton className="reveal-file" value={model.path} label={`Copy path of ${model.name}`} size={18} weight="fill" onError={copyError}/><button className="icon-button reveal-file" aria-label={`Show ${model.name} in folder`} title="Show in folder" {...busyButton(isBusy('reveal'), !tauriDesktop)} onClick={() => revealFile(model.path)}><FolderOpen size={18} weight="fill"/></button><Reveal open={aliasEditors.includes(model.path)} className="model-alias-reveal">{aliasEditors.includes(model.path) && <div className="row-aliases"><ModelAliases path={model.path} aliases={aliasesFor(model.path)} routes={routes} disabled={!desktop} onSave={saveAliases} onError={copyError}/></div>}</Reveal></div>; })}</div></>}
           <Reveal open={modelFiles.length === 0}>{modelFiles.length === 0 && <div className="local-empty"><FolderOpen size={18}/><p>No models on this machine yet. Download one from the <button className="ghost" onClick={() => setTab('hub')}>Hub</button> or point Noullama at a GGUF file.</p></div>}</Reveal>
           <Reveal open={scanWarnings.length > 0}>{scanWarnings.length > 0 && <div className="hint" role="status">{scanWarnings.map(warning => <p key={warning}>{warning}</p>)}</div>}</Reveal>
           <div className="import-note"><span className="import-tile"><FolderOpen size={23} weight="fill"/></span><div><strong>Local GGUF</strong><p>Already have a GGUF file? Pick it here instead of downloading.</p></div><button className="ghost" {...busyButton(isBusy('browse'), !tauriDesktop)} onClick={() => browseFile('model_path', 'loading')}>Browse local model<ArrowRight size={14}/></button></div>
-          <section className="panel directory-panel"><label>Model download directory<div className="file-input-row"><input aria-label="Model download directory" value={downloadDir} placeholder={snapshot ? `${snapshot.data_dir}/models` : 'Default app model directory'} onChange={e => setDownloadDir(e.target.value)}/><button className="secondary" type="button" {...busyButton(isBusy('directory'), anyDownloadActive || downloadDir === snapshot?.settings.download_dir)} onClick={saveDownloadDirectory}>Save directory</button></div><small>New downloads use this directory. Existing files stay in place.</small></label></section>
+          <section className="panel directory-panel" data-save-prompt><label>Model download directory<div className="file-input-row"><input aria-label="Model download directory" value={downloadDir} placeholder={snapshot ? `${snapshot.data_dir}/models` : 'Default app model directory'} onChange={e => setDownloadDir(e.target.value)}/>{downloadDirDirty && <button className="ghost" type="button" disabled={isBusy('directory')} onClick={() => setDownloadDir(snapshot?.settings.download_dir ?? '')}>Discard</button>}<button data-save-action className={downloadDirDirty ? "primary" : "secondary"} type="button" {...busyButton(isBusy('directory'), anyDownloadActive || !downloadDirDirty)} onClick={saveDownloadDirectory}>Save directory</button></div><small>New downloads use this directory. Existing files stay in place.</small></label></section>
         </>}
         {tab === 'hub' && <>
           <form className="hub-search" onSubmit={e => { e.preventDefault(); const q = query.trim(); action('search', async () => { setModels(await invoke('search_models', { query: q, contextSize: settings.context_size, gpuLayers: settings.gpu_layers })); setSearched(q); }); }}><div className="search-input"><Search size={17}/><input aria-label="Search decision models" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search decision models, or enter organization/repository"/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setModels([]); setSearched(''); }}><X size={15}/></button>}</div><button className="secondary" {...busyButton(isBusy('search'))}>{showBusy('search') ? 'Searching…' : 'Search'}</button></form>
@@ -1272,7 +1329,7 @@ function App() {
                 <div className="detail-head"><AuthorLogo author={inspection.repo.split('/')[0]} size={56}/><div><h2>{inspection.repo.split('/').slice(1).join('/')}</h2><p>{inspection.repo.split('/')[0]}</p></div><CopyButton className="detail-copy" value={inspection.repo} label="Copy repository id" size={15} onError={copyError}/></div>
                 <div className="detail-chips"><span className="chip">GGUF</span><span className="chip">{inspection.files.length} {inspection.files.length === 1 ? 'file' : 'files'}</span>{inspection.decision === 'native' && <span className="chip success" title="Built-in decision support: llama.cpp answers decisions itself.">Native</span>}{inspection.decision === 'non-native' && <span className="chip" title="No built-in decision support: Noullama prompts the model.">Non-native</span>}{inspection.sha && <span className="chip chip-copy" title={inspection.sha}>Revision <code>{inspection.sha.slice(0, 10)}</code><CopyButton value={inspection.sha} label="Copy full revision" size={12} onError={copyError}/></span>}</div>
                 {inspection.decision === 'unknown' && <p className="hint">This repo advertises a decision model, but its Hub metadata has no decision_type, so Noullama does not know how it will be read yet — it may need its own runtime or a sidecar head. Check the repo card before downloading.</p>}
-                <div className="files" id="hub-files">{inspection.files.length === 0 ? <p className="hint">No GGUF files in this repository. Open a GGUF conversion of this model.</p> : inspection.files.map(file => { const fileDownload = downloadFor(inspection.repo, file.name); const isPreparing = preparing.includes(`${inspection.repo}/${file.name}`); const savedPath = downloadedPath(inspection.repo, file.name); const saved = savedPath !== undefined; return <div className="file-entry" key={file.name}><div className="file-row"><FileJson size={17}/><div><span className="identity-line"><strong>{file.name}</strong><CopyButton value={file.name} label={`Copy file name ${file.name}`} size={12} onError={copyError}/></span><small>{file.projector ? 'Multimodal projector' : file.mtp_head ? 'MTP head' : 'Model weights'}{file.size ? ` / ${(file.size / 1e9).toFixed(2)} GB` : ''}</small></div>{!file.projector && !file.mtp_head && <FileFit fit={file.fit}/>}{saved && !file.projector && !file.mtp_head ? <button className="secondary compact" title={`Load ${file.name} in Loading`} onClick={() => { selectModel(savedPath!); setTab('loading'); }}><Play size={14}/>Load</button> : <button className="secondary compact" {...busyButton(isPreparing, saved || !!fileDownload?.active)} title={saved ? `${file.name} is already in your library` : undefined} onClick={() => startDownload(inspection.repo, file.name)}>{saved ? <><Check size={14}/>Downloaded</> : <><ArrowDownToLine size={14}/>Download</>}</button>}</div>{fileDownload ? <DownloadPanel download={fileDownload} busy={isBusy('cancel')} onCancel={() => cancelDownload(fileDownload.id)} onReveal={tauriDesktop ? () => revealFile(fileDownload.path!) : undefined} onSelect={() => { if (file.projector) edit('mmproj_path', fileDownload.path!); else if (file.mtp_head) { edit('mtp_path', fileDownload.path!); edit('mtp', true); } else selectModel(fileDownload.path!); setTab('loading'); }}/> : isPreparing ? <div className="download-preparing" role="status"><RefreshCw className="spin" size={14}/>Preparing download…</div> : null}</div>; })}</div>
+                <div className="files" id="hub-files">{inspection.files.length === 0 ? <p className="hint">No GGUF files in this repository. Open a GGUF conversion of this model.</p> : inspection.files.map(file => { const fileDownload = downloadFor(inspection.repo, file.name); const isPreparing = preparing.includes(`${inspection.repo}/${file.name}`); const savedPath = downloadedPath(inspection.repo, file.name); const saved = savedPath !== undefined; return <div className="file-entry" key={file.name}><div className="file-row"><FileJson size={17}/><div><span className="identity-line"><strong>{file.name}</strong><CopyButton value={file.name} label={`Copy file name ${file.name}`} size={12} onError={copyError}/></span><small>{file.projector ? 'Multimodal projector' : file.mtp_head ? 'MTP head' : 'Model weights'}{file.size ? ` / ${(file.size / 1e9).toFixed(2)} GB` : ''}</small></div>{!file.projector && !file.mtp_head && <FileFit fit={file.fit}/>}{saved && !file.projector && !file.mtp_head ? <button className="secondary compact" title={`Load ${file.name} in Loading`} onClick={() => { if (setTab('loading')) selectModel(savedPath!); }}><Play size={14}/>Load</button> : <button className="secondary compact" {...busyButton(isPreparing, saved || !!fileDownload?.active)} title={saved ? `${file.name} is already in your library` : undefined} onClick={() => startDownload(inspection.repo, file.name)}>{saved ? <><Check size={14}/>Downloaded</> : <><ArrowDownToLine size={14}/>Download</>}</button>}</div>{fileDownload ? <DownloadPanel download={fileDownload} busy={isBusy('cancel')} onCancel={() => cancelDownload(fileDownload.id)} onReveal={tauriDesktop ? () => revealFile(fileDownload.path!) : undefined} onSelect={() => { if (!setTab('loading')) return; if (file.projector) edit('mmproj_path', fileDownload.path!); else if (file.mtp_head) { edit('mtp_path', fileDownload.path!); edit('mtp', true); } else selectModel(fileDownload.path!); }}/> : isPreparing ? <div className="download-preparing" role="status"><RefreshCw className="spin" size={14}/>Preparing download…</div> : null}</div>; })}</div>
               </>}
             </section>
           </div>
@@ -1315,10 +1372,10 @@ function App() {
                 control={<input id="hf-cli-path" value={settings.hf_path} onChange={e => edit('hf_path', e.target.value)} placeholder="hf"/>}/>
             </SettingSection>
           </div></section>
-          <div className={`save-bar ${runtimeFormDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={String(runtimeFormDirty)}>{runtimeFormDirty ? running ? 'You have unsaved changes. Loading a model does not save them, and loaded models keep the build they started with.' : 'You have unsaved changes. Loading a model does not save them.' : running ? 'All changes saved. Loaded models keep the build they started with.' : 'All changes saved.'}</Reveal><button className={runtimeFormDirty ? 'primary' : 'secondary'} {...busyButton(isBusy('save', 'save-load', 'start'), !runtimeFormDirty, isBusy('save'))} onClick={() => action('save', async () => { await saveRuntimeSettings(); setNotice({ text: 'Settings saved.', error: false, tone: 'success' }); })}>Save settings</button></div>
+          <div data-save-prompt className={`save-bar ${runtimeFormDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={String(runtimeFormDirty)}>{runtimeFormDirty ? running ? 'You have unsaved changes. Loading a model does not save them, and loaded models keep the build they started with.' : 'You have unsaved changes. Loading a model does not save them.' : running ? 'All changes saved. Loaded models keep the build they started with.' : 'All changes saved.'}</Reveal><div className="save-actions">{runtimeFormDirty && <button className="ghost" disabled={savingGroup} onClick={discardRuntimeSettings}>Discard</button>}<button data-save-action className={runtimeFormDirty ? 'primary' : 'secondary'} {...busyButton(isBusy('save', 'save-load', 'start'), !runtimeFormDirty, isBusy('save'))} onClick={() => action('save', async () => { await saveRuntimeSettings(); setNotice({ text: 'Settings saved.', error: false, tone: 'success' }); })}>Save settings</button></div></div>
         </>}
         {tab === 'library' && <Library library={snapshot?.library ?? null} loadedPaths={libraryLoadedPaths}
-          companions={libraryCompanions} desktop={desktop} inDesktopApp={tauriDesktop} scrollPosition={libraryScroll} hubRepos={hubRepos} {...libraryActions}/>}
+          companions={libraryCompanions} desktop={desktop} inDesktopApp={tauriDesktop} scrollPosition={libraryScroll} hubRepos={hubRepos} onDirtyChange={setLibraryDirty} {...libraryActions}/>}
         {tab === 'settings' && <>
           <section className="panel settings-panel"><div className="panel-heading"><span><MemoryStick size={16}/> Memory protection</span></div><div className="settings-body">
             <div className="setting-rows">
@@ -1345,7 +1402,7 @@ function App() {
                 <SettingRow label="Address" control={<span className="file-input-row"><code>{apiOrigin}/</code><CopyButton value={`${apiOrigin}/`} label="Copy browser-interface address" size={13} onError={copyError}/><a className="secondary compact" href={`${apiOrigin}/`} target="_blank" rel="noreferrer">Open<ExternalLink size={13}/></a></span>}/>
               </div></Reveal>
               <p className="rail-note">Use Noullama in your browser at this address, on this machine only. The browser asks for the username and password below — a password manager can fill them. Loading, downloads and settings work as in the desktop app; the file picker, opening folders, quitting, installing updates and changing these sign-in details stay desktop-only.</p>
-              <form aria-label="Browser sign-in" onSubmit={event => { event.preventDefault(); void action('web-password', async () => { await invoke('set_web_password', { username: webUsername, password: webPassword }); setWebPassword(''); setNotice({ text: 'Browser sign-in saved.', error: false, tone: 'success' }); }); }}>
+              <form aria-label="Browser sign-in" data-save-prompt onSubmit={event => { event.preventDefault(); void action('web-password', async () => { await invoke('set_web_password', { username: webUsername, password: webPassword }); setWebUsername(webUsername.trim()); setWebPassword(''); setNotice({ text: 'Browser sign-in saved.', error: false, tone: 'success' }); }); }}>
                 <div className="setting-rows">
                   <SettingRow label="Turn on" description={snapshot?.web_password_set ? undefined : 'Set a password first.'}
                     control={<Toggle label={snapshot?.web_ui_enabled ? 'On' : 'Off'} ariaLabel="Browser interface" checked={!!snapshot?.web_ui_enabled} disabled={!snapshot?.web_password_set} onChange={on => void action('web-toggle', async () => { await invoke('set_web_enabled', { enabled: on }); })}/>}/>
@@ -1354,7 +1411,7 @@ function App() {
                   <SettingRow label="Password" htmlFor="web-password" description="At least 8 characters. Stored only as a salted hash on this machine."
                     control={<input id="web-password" type="password" autoComplete="new-password" required minLength={8} value={webPassword} onChange={event => setWebPassword(event.target.value)}/>}/>
                   <SettingRow label=""
-                    control={<span className="save-actions"><button type="submit" className="primary" {...busyButton(isBusy('web-password'), !webUsername.trim() || webPassword.length < 8)}>{snapshot?.web_password_set ? 'Change password' : 'Set password'}</button>{snapshot?.web_password_set && <button type="button" className="ghost" {...busyButton(isBusy('web-password-clear'))} onClick={() => void action('web-password-clear', async () => { await invoke('clear_web_password'); setWebPassword(''); })}>Remove password</button>}</span>}/>
+                    control={<span className="save-actions">{browserSignInDirty && <button type="button" className="ghost" disabled={isBusy('web-password')} onClick={() => { setWebUsername(snapshot?.web_username || 'noullama'); setWebPassword(''); }}>Discard</button>}<button data-save-action type="submit" className="primary" {...busyButton(isBusy('web-password'), !webUsername.trim() || webPassword.length < 8)}>{snapshot?.web_password_set ? 'Change password' : 'Set password'}</button>{snapshot?.web_password_set && <button type="button" className="ghost" {...busyButton(isBusy('web-password-clear'))} onClick={() => void action('web-password-clear', async () => { await invoke('clear_web_password'); setWebPassword(''); })}>Remove password</button>}</span>}/>
                 </div>
               </form>
             </div>
@@ -1459,8 +1516,9 @@ function App() {
             </SettingSection>
           </div></section>
           <Reveal open={runtimeUpdating}>{runtimeUpdating && <div className="notice error runtime-update-note"><span>Updating llama.cpp — this should be fast. Loading is paused until the download finishes.</span><button type="button" className="secondary compact" onClick={() => setTab('runtime')}>Automatic update settings</button></div>}</Reveal>
-          <div className={`save-bar load-bar ${loadPanelDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={JSON.stringify([runtimeUpdating, loadPanelDirty, reloadSelected, selectedInstances.length, !!selectedInstance, running])}>{runtimeUpdating ? 'Updating llama.cpp — this should be fast. Loading is paused until it finishes.' : loadPanelDirty ? 'You have unsaved changes. Loading saves them first.' : reloadSelected ? 'The selected model was loaded with other settings. Reload model applies these.' : selectedInstances.length > 1 ? `The selected model is loaded ${selectedInstances.length} times. Eject and Reload act on the instance chosen above.` : selectedInstance ? 'The selected model is loaded with these settings.' : running ? 'Settings apply when you load. Loaded models keep the settings they started with.' : 'Settings apply when you load.'}</Reveal><div className="load-bar-actions">
-            <button className="secondary" {...busyButton(modelPending, !loadPanelDirty, isBusy('save-load'))} onClick={() => action('save-load', async () => { await saveLoadSettings(); setNotice({ text: 'Settings saved.', error: false, tone: 'success' }); })}>Save settings</button>
+          <div data-save-prompt className={`save-bar load-bar ${loadPanelDirty ? 'dirty' : ''}`}><Reveal open className="hint" swapKey={JSON.stringify([runtimeUpdating, loadPanelDirty, reloadSelected, selectedInstances.length, !!selectedInstance, running])}>{runtimeUpdating ? 'Updating llama.cpp — this should be fast. Loading is paused until it finishes.' : loadPanelDirty ? 'Save or discard your changes before loading.' : reloadSelected ? 'The selected model was loaded with other settings. Reload model applies these.' : selectedInstances.length > 1 ? `The selected model is loaded ${selectedInstances.length} times. Eject and Reload act on the instance chosen above.` : selectedInstance ? 'The selected model is loaded with these settings.' : running ? 'Settings apply when you load. Loaded models keep the settings they started with.' : 'Settings apply when you load.'}</Reveal><div className="load-bar-actions">
+            {loadPanelDirty && <button className="ghost" disabled={modelPending || savingGroup} onClick={discardLoadSettings}>Discard</button>}
+            <button data-save-action className={loadPanelDirty ? 'primary' : 'secondary'} {...busyButton(modelPending, !loadPanelDirty, isBusy('save-load'))} onClick={() => action('save-load', async () => { await saveLoadSettings(); setNotice({ text: 'Settings saved.', error: false, tone: 'success' }); })}>Save settings</button>
             {selectedInstance && <button className="secondary" {...busyButton(modelPending, false, false)} title={selectedInstance.ready ? `Unload ${apiName(selectedInstance)}; other loaded models keep running` : undefined} onClick={() => void eject(selectedInstance.id)}>{selectedInstance.ready ? <Unplug size={13}/> : <Square size={13}/>}{selectedInstance.ready ? 'Eject' : 'Cancel loading'}</button>}
             {(!selectedInstance || reloadSelected) && <button className="primary" {...busyButton(modelPending, !model.selected || model.missing || splitBlocked || runtimeUpdating || (!!selectedInstance && !selectedInstance.ready), isBusy('start'))} title={runtimeUpdating ? 'Updating llama.cpp — this should be fast' : !selectedInstance && running ? 'Loads beside the models already loaded' : undefined} onClick={() => void loadSelected({ replace: replaceOnLoad })}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <Play size={14}/>} {showBusy('start') ? 'Starting…' : selectedInstance ? 'Reload model' : running ? 'Load beside' : 'Load model'}</button>}
             {selectedInstance && <button className={reloadSelected ? 'secondary' : 'primary'} {...busyButton(modelPending, !model.selected || model.missing || splitBlocked || runtimeUpdating, isBusy('start'))} title={runtimeUpdating ? 'Updating llama.cpp — this should be fast' : "Loads one more instance of this file beside the loaded one. It answers to the file's names with a suffix such as -i-2."} onClick={() => void loadSelected()}>{showBusy('start') ? <RefreshCw className="spin" size={14}/> : <CleanPlus size={14}/>} {showBusy('start') ? 'Starting…' : 'Load another instance'}</button>}
@@ -1483,7 +1541,7 @@ function App() {
     {showDownloadToast && <aside className="download-toast" aria-label="Downloads" ref={toastRef}>
       <div className="toast-head"><strong>Downloads{toastDownloads.length > 1 ? ` (${toastDownloads.length})` : ''}</strong><button className="icon-button" aria-label={toastCollapsed ? 'Show downloads' : 'Collapse downloads'} aria-expanded={!toastCollapsed} onClick={() => setToastCollapsed(v => !v)}>{toastCollapsed ? <ChevronUp size={15}/> : <ChevronDown size={15}/>}</button></div>
       <Reveal open={!toastCollapsed}>{!toastCollapsed && <div className="toast-list">{toastDownloads.map(item => <div className="toast-item" key={item.id}>
-        <div className="toast-row"><button className="toast-open" onClick={() => { setTab('hub'); openRepo(item.repo); }}><strong>{item.file}</strong><small>{item.active ? `${item.repo} / ${item.progress === null ? 'Connecting' : `${item.progress.toFixed(0)}%`}` : `${item.repo} / Downloaded`}</small></button>{item.active ? <button className="icon-button" aria-label={`Cancel download of ${item.file}`} title="Cancel download" {...busyButton(isBusy('cancel'))} onClick={() => cancelDownload(item.id)}><X size={15}/></button> : <><CircleCheck className="toast-done" size={17}/><button className="icon-button" aria-label={`Dismiss ${item.file}`} title="Dismiss" onClick={() => void dismissDownload(item.id)}><X size={15}/></button></>}</div>
+        <div className="toast-row"><button className="toast-open" onClick={() => { if (setTab('hub')) openRepo(item.repo); }}><strong>{item.file}</strong><small>{item.active ? `${item.repo} / ${item.progress === null ? 'Connecting' : `${item.progress.toFixed(0)}%`}` : `${item.repo} / Downloaded`}</small></button>{item.active ? <button className="icon-button" aria-label={`Cancel download of ${item.file}`} title="Cancel download" {...busyButton(isBusy('cancel'))} onClick={() => cancelDownload(item.id)}><X size={15}/></button> : <><CircleCheck className="toast-done" size={17}/><button className="icon-button" aria-label={`Dismiss ${item.file}`} title="Dismiss" onClick={() => void dismissDownload(item.id)}><X size={15}/></button></>}</div>
         {item.active && <div className="download-track" aria-hidden="true"><i style={{ width: `${Math.max(0, Math.min(100, item.progress ?? 0))}%` }}/></div>}
       </div>)}</div>}</Reveal>
     </aside>}
