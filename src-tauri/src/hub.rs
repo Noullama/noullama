@@ -395,7 +395,7 @@ async fn list_local_models(state: &AppState) -> Result<Value, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| m["mtp_head"] != true && !m["name"].as_str().unwrap_or_default().to_lowercase().contains("mmproj"))
+        .filter(|m| m["mtp_head"] != true && !m["name"].as_str().unwrap_or_default().to_lowercase().contains("mmproj") && !crate::gguf::named_like_imatrix(m["name"].as_str().unwrap_or_default()))
         .filter_map(|m| m["path"].as_str().map(str::to_owned))
         .collect();
     crate::library::ensure(state, &models).await;
@@ -506,6 +506,11 @@ fn scan_local_models(
                     // file version): a standalone head, or a model that can use
                     // its own MTP layers or a fitting head in its folder.
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    // An imatrix is quantization calibration data, not a model:
+                    // never list it as one or register it in models.yml.
+                    if crate::gguf::named_like_imatrix(&name) {
+                        continue;
+                    }
                     let text = path.to_string_lossy();
                     let projector = name.to_lowercase().contains("mmproj");
                     let info = crate::gguf::info(&text);
@@ -788,13 +793,27 @@ pub async fn author_avatar(
     pixels: Option<u32>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let source = lookup_author_avatar(state.inner(), &author).await?;
-    let pixels = pixels.unwrap_or(64).clamp(24, 192);
-    Ok(tokio::task::spawn_blocking(move || {
-        source.map(|source| raster_avatar(&source, pixels).unwrap_or(source))
+    // One canonical size per author, cached for the session: the UI scales
+    // the image with CSS, so a per-size raster would redo the download and
+    // the full-size resize for every display size. The pixels argument is
+    // still accepted from callers but no longer selects a separate raster.
+    let _ = pixels;
+    let state = state.inner();
+    if let Some(cached) = state.avatars.lock().await.get(&author).cloned() {
+        return Ok(cached);
+    }
+    let source = lookup_author_avatar(state, &author).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        source.map(|source| raster_avatar(&source, 192).unwrap_or(source))
     })
     .await
-    .map_err(|e| e.to_string())?)
+    .map_err(|e| e.to_string())?;
+    let mut cache = state.avatars.lock().await;
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(author, result.clone());
+    Ok(result)
 }
 
 fn raster_avatar(source: &str, pixels: u32) -> Option<String> {
@@ -957,6 +976,7 @@ pub async fn search_models(
                             name.ends_with(".gguf")
                                 && !name.to_lowercase().contains("mmproj")
                                 && !crate::gguf::named_like_mtp_head(name)
+                                && !crate::gguf::named_like_imatrix(name)
                         })
                     })
                     .filter_map(|file| file["size"].as_u64())
@@ -983,10 +1003,14 @@ fn inspection_files(
             let name = file["rfilename"].as_str().unwrap_or_default();
             let projector = name.to_lowercase().contains("mmproj");
             let mtp_head = crate::gguf::named_like_mtp_head(name);
-            let fit = if projector || mtp_head { None } else {
+            // An imatrix is quantization calibration data: listed like the
+            // other companion files, but it is not weights, gets no fit, and
+            // is never offered as a model to load.
+            let imatrix = crate::gguf::named_like_imatrix(name);
+            let fit = if projector || mtp_head || imatrix { None } else {
                 file["size"].as_u64().and_then(|size| crate::hardware::fit_model_bytes(size, context_size, gpu_layers, hardware))
             };
-            json!({"name": file["rfilename"], "size": file["size"], "projector": projector, "mtp_head": mtp_head, "fit": fit})
+            json!({"name": file["rfilename"], "size": file["size"], "projector": projector, "mtp_head": mtp_head, "imatrix": imatrix, "fit": fit})
         }).collect()
 }
 
@@ -1409,10 +1433,13 @@ mod tests {
             {"rfilename": "mmproj-F16.gguf", "size": 930_000_000},
             {"rfilename": "unknown.gguf"},
             {"rfilename": "mtp-model-Q8.gguf", "size": 400_000_000},
+            {"rfilename": "reproduce/imatrix-v13.gguf", "size": 3_630_000},
             {"rfilename": "README.md", "size": 50}
         ]});
         let files = inspection_files(&model, 8192, 99, &hardware);
-        assert_eq!(files.len(), 5);
+        assert_eq!(files.len(), 6, "every GGUF is listed; only the README is not");
+        assert_eq!(files[5]["imatrix"], true);
+        assert!(files[5]["fit"].is_null());
         assert_eq!(files[4]["mtp_head"], true);
         assert!(files[4]["fit"].is_null());
         assert_eq!(files[0]["mtp_head"], false);

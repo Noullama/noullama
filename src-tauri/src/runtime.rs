@@ -2,7 +2,7 @@ use crate::api_keys::{Access, KeyStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -169,6 +169,10 @@ pub struct AppState {
     pub instance_freed: Arc<tokio::sync::Notify>,
     /// The GPU runtime's `--list-devices`, until the runtime changes.
     pub devices: Arc<Mutex<crate::devices::DeviceCache>>,
+    /// Rasterized author avatars by author name, for the session. A lookup
+    /// downloads and resizes the full-size original, so it happens at most
+    /// once per author however many sizes the UI shows that author at.
+    pub avatars: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 // A launch owns its credentials until all its requests and polling tasks finish.
@@ -730,6 +734,7 @@ impl AppState {
             request_seq: Default::default(),
             instance_freed: Default::default(),
             devices: Default::default(),
+            avatars: Default::default(),
             local_client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(120))

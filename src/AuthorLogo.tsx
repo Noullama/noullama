@@ -17,9 +17,14 @@ export function authorFromPath(path: string): string | null {
 // the first time that author appears. While the lookup or the image is still
 // loading, a small spinner holds the spot; the image then fades in. When the
 // profile has no usable image, the author's initials are shown.
+// One canonical size for every author, whatever size this instance renders
+// at: the backend rasterizes once and the browser scales it down, so the
+// same author at several sizes shares a single lookup instead of refetching
+// (and re-resizing the full-size original) per size.
+const AVATAR_PIXELS = 192;
+
 export function AuthorLogo({ author, size = 28 }: { author: string | null; size?: number }) {
-  const pixels = Math.max(24, Math.min(192, Math.round((size - 2) * window.devicePixelRatio)));
-  const key = author ? `${author}:${pixels}` : '';
+  const key = author ?? '';
   const lookup = !!author && backendConnected();
   const [url, setUrl] = useState<string | null | undefined>(() => lookup ? resolved.get(key) : null);
   const [failed, setFailed] = useState(false);
@@ -35,7 +40,7 @@ export function AuthorLogo({ author, size = 28 }: { author: string | null; size?
     if (!request) {
       const oldest = avatars.keys().next().value;
       if (avatars.size >= 64 && oldest) { avatars.delete(oldest); resolved.delete(oldest); }
-      request = invoke<string | null>('author_avatar', { author, pixels }).catch(() => null);
+      request = invoke<string | null>('author_avatar', { author, pixels: AVATAR_PIXELS }).catch(() => null);
       avatars.set(key, request);
     }
     request.then(found => { resolved.set(key, found); if (!cancelled) setUrl(found); });

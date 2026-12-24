@@ -98,6 +98,17 @@ pub fn named_like_mtp_head(name: &str) -> bool {
             .any(|word| word == "mtp")
 }
 
+/// Whether a file name looks like an importance-matrix (imatrix) GGUF: the
+/// calibration data a quantizer reads, never loadable weights, as in
+/// llama.cpp's published `imatrix.gguf` sidecars.
+pub fn named_like_imatrix(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    name.ends_with(".gguf")
+        && name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "imatrix")
+}
+
 /// How a model can use MTP: through its own layers, or through a head in
 /// the same folder whose width fits it.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -392,6 +403,11 @@ mod tests {
         assert!(!named_like_mtp_head("Qwen3.5-9B-Q8_0.gguf"));
         assert!(!named_like_mtp_head("smtpd-model.gguf"));
         assert!(!named_like_mtp_head("mtp-notes.txt"));
+        assert!(named_like_imatrix("imatrix-v13.gguf"));
+        assert!(named_like_imatrix("reproduce/imatrix.gguf"));
+        assert!(named_like_imatrix("model.imatrix.gguf"));
+        assert!(!named_like_imatrix("model-Q8_0.gguf"));
+        assert!(!named_like_imatrix("imatrix-model.gguf.txt"));
     }
 
     #[test]
