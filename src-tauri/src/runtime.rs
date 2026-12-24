@@ -1,4 +1,5 @@
 use crate::api_keys::{Access, KeyStore};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -409,6 +410,11 @@ impl Instance {
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
+    }
+    /// Whether this instance reads images: native instances do, prompt-layout
+    /// (readout) ones are text only and reject images before any file is read.
+    pub(crate) fn accepts_images(&self) -> bool {
+        self.session.readout.get().is_none()
     }
     pub fn path(&self) -> &str {
         &self.settings.model_path
@@ -861,6 +867,29 @@ impl AppState {
     /// idle the longest. When every ready instance is busy, answers at once
     /// (setting "reject") or waits for the first to free up (setting "wait",
     /// up to `any_available_wait_ms`). The claim is held until the request ends.
+    /// Whether an `any-available` request could be served at all right now:
+    /// some eligible instance is ready (busy ones count; the wait for a free
+    /// one is claim_any's). Lets a caller reject a path it cannot read, or a
+    /// restricted key, before claiming or waiting — claiming rechecks.
+    pub async fn any_available_eligible(&self, access: &Access) -> Result<(), AnyError> {
+        let mut instances = self.instances.lock().await.clone();
+        if access.0.is_some() {
+            crate::library::refresh(self).await;
+            let library = self.library.lock().await;
+            let allowed = access.allowed_paths(self, &library).await.unwrap_or_default();
+            let had_ready = instances.iter().any(|instance| instance.is_ready() && allowed.contains(instance.path()));
+            instances.retain(|instance| allowed.contains(instance.path()) && instance.matches_loaded_sum(access));
+            if had_ready && !instances.iter().any(|instance| instance.is_ready()) {
+                return Err(AnyError::LoadedChecksum);
+            }
+        }
+        if instances.iter().any(|i| i.is_ready()) {
+            Ok(())
+        } else {
+            Err(AnyError::NoneReady(format!("No loaded instance is ready for \"{ANY_AVAILABLE}\". Load a model in noullama, or wait for one to finish loading.")))
+        }
+    }
+
     pub async fn claim_any(&self, access: &Access) -> Result<Claim, AnyError> {
         let (wait, wait_ms) = {
             let settings = self.settings.lock().await;
@@ -1030,6 +1059,9 @@ impl AppState {
             validate_result(&payload, &result).map_err(Other)?;
             return Ok(result);
         }
+        // Local paths in images/files become the data URLs the runtime
+        // takes; data URLs already inline pass through unchanged.
+        resolve_media_paths(&mut payload).await.map_err(Other)?;
         payload["model"] = json!(session.alias);
         let response = self
             .local_client
@@ -1074,6 +1106,146 @@ impl AppState {
     }
 }
 
+fn is_data_url(value: &str) -> bool {
+    // Scheme and media type are case-insensitive; only the small header
+    // before the first comma is inspected, never the payload.
+    let header = &value[..value.find(',').unwrap_or(value.len())];
+    let header = header.to_ascii_lowercase();
+    (header.starts_with("data:image/") || header.starts_with("data:audio/"))
+        && header.ends_with(";base64")
+}
+
+/// Decoded size of an inline base64 data URL, estimated from its length
+/// (base64 expands 3 bytes to 4 characters, less any "=" padding).
+fn data_url_bytes(value: &str) -> u64 {
+    let Some(comma) = value.find(',') else {
+        return 0;
+    };
+    let payload = &value[comma + 1..];
+    let padding = if payload.ends_with("==") {
+        2
+    } else if payload.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    (payload.len() as u64).saturating_mul(3) / 4 - padding.min((payload.len() as u64).saturating_mul(3) / 4)
+}
+
+/// A local path, as opposed to a data URL or a web address. Relative paths
+/// resolve against this app's working directory when they are read.
+fn is_file_path(value: &str) -> bool {
+    if value.is_empty() || value.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        return false;
+    }
+    // A scheme-like prefix ("https:…", "file:…") is an address, not a path;
+    // a one-letter prefix is a Windows drive ("C:\…", "C:/…", "C:…").
+    if let Some(colon) = value.find(':') {
+        let scheme = &value[..colon];
+        let scheme_like = !scheme.is_empty()
+            && scheme.len() > 1
+            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if scheme_like {
+            return false;
+        }
+    }
+    !value.contains("://")
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    let home = home_dir();
+    expand_home_in(path, home.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
+fn expand_home_in(path: &str, home: Option<&std::ffi::OsStr>) -> PathBuf {
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .or_else(|| (path == "~").then_some(""));
+    match rest {
+        // With no home to expand into, keep the path as written so the read
+        // fails plainly instead of silently landing in the working directory.
+        Some(rest) => match home {
+            Some(home) if !home.is_empty() => PathBuf::from(home).join(rest),
+            _ => PathBuf::from(path),
+        },
+        None => PathBuf::from(path),
+    }
+}
+
+const MEDIA_TOTAL_ERROR: &str =
+    "Images and files add up to more than 60 MB. Use fewer or smaller files.";
+
+static MEDIA_READ_PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+/// Replaces local paths in `images`/`files` with base64 data URLs, read
+/// from this machine. Data URLs pass through unchanged. Together they share
+/// the picked images' caps: 20 MB per path file and 60 MB in all (inline
+/// data URLs count by their decoded size). At most two requests read path
+/// files at a time, so concurrent calls cannot each buffer tens of MB.
+pub async fn resolve_media_paths(payload: &mut Value) -> Result<(), String> {
+    let mut jobs: Vec<(String, usize, String, bool)> = Vec::new();
+    let mut inline_total = 0u64;
+    for key in ["images", "files"] {
+        if let Some(list) = payload[key].as_array() {
+            for (index, item) in list.iter().enumerate() {
+                if let Some(value) = item.as_str() {
+                    if is_data_url(value) {
+                        inline_total = inline_total.saturating_add(data_url_bytes(value));
+                    } else {
+                        jobs.push((key.to_string(), index, value.to_string(), key == "files"));
+                    }
+                }
+            }
+        }
+    }
+    if inline_total > crate::files::MAX_TOTAL_BYTES {
+        return Err(MEDIA_TOTAL_ERROR.into());
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let permits = MEDIA_READ_PERMITS.get_or_init(|| tokio::sync::Semaphore::new(2));
+    let _permit = permits
+        .acquire()
+        .await
+        .map_err(|_| "Reading image files is no longer available.".to_string())?;
+    let targets: Vec<(String, usize)> = jobs.iter().map(|(key, index, _, _)| (key.clone(), *index)).collect();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let mut total = inline_total;
+        let mut urls = Vec::with_capacity(jobs.len());
+        for (_, _, raw, allow_audio) in &jobs {
+            let remaining = crate::files::MAX_TOTAL_BYTES - total;
+            let (mime, data) = crate::files::read_media_file(&expand_home(raw), *allow_audio, remaining)?;
+            let bytes = data.len() as u64;
+            if bytes > remaining {
+                return Err(MEDIA_TOTAL_ERROR.into());
+            }
+            total += bytes;
+            urls.push(format!("data:{mime};base64,{}", STANDARD.encode(data)));
+        }
+        Ok::<_, String>(urls)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    for ((key, index), url) in targets.into_iter().zip(resolved) {
+        payload[key][index] = json!(url);
+    }
+    Ok(())
+}
+
 fn has_images(payload: &Value) -> bool {
     ["images", "files"]
         .iter()
@@ -1084,23 +1256,23 @@ pub fn validate_request(payload: &Value) -> Result<(), String> {
     if !payload.is_object() || payload.get("state").is_none() {
         return Err("Request needs a state field and a questions object.".into());
     }
-    // The runtime takes inline data URLs only; reject anything else here so
-    // the error names the field instead of surfacing as a runtime 400.
+    // Each entry is an inline base64 data URL or a local file path (read
+    // and inlined by resolve_media_paths before the runtime sees it);
+    // reject anything else here so the error names the field instead of
+    // surfacing as a runtime 400.
     for key in ["images", "files"] {
         let Some(list) = payload.get(key) else {
             continue;
         };
         let valid = list.as_array().is_some_and(|list| {
             list.iter().all(|item| {
-                item.as_str().is_some_and(|url| {
-                    (url.starts_with("data:image/") || url.starts_with("data:audio/"))
-                        && url.contains(";base64,")
-                })
+                item.as_str()
+                    .is_some_and(|value| is_data_url(value) || is_file_path(value))
             })
         });
         if !valid {
             return Err(format!(
-                "{key} must be an array of base64 data URLs (data:image/...;base64,...)."
+                "{key} must be an array of base64 data URLs (data:image/...;base64,...) or local file paths."
             ));
         }
     }
@@ -2980,22 +3152,102 @@ mod tests {
         assert_eq!(routes.iter().filter(|r| r.name == "qwen-i-2").count(), 2);
     }
     #[test]
-    fn images_must_be_inline_data_urls() {
+    fn images_accept_data_urls_or_local_paths() {
         let question = json!({"q": {"type": "noul", "instructions": "Is there a table?"}});
-        let ok = json!({"state": null, "questions": question, "images": ["data:image/png;base64,iVBORw0KGgo="]});
-        assert!(validate_request(&ok).is_ok());
-        assert!(has_images(&ok));
+        for images in [
+            json!(["data:image/png;base64,iVBORw0KGgo="]),
+            json!(["DATA:IMAGE/PNG;BASE64,iVBORw0KGgo="]),
+            json!(["/home/you/receipt.png"]),
+            json!(["receipt.png"]),
+            json!(["~/receipt.png"]),
+            json!(["C:\\pics\\a.png"]),
+        ] {
+            let request = json!({"state": null, "questions": question, "images": images});
+            assert!(validate_request(&request).is_ok(), "{images}");
+            assert!(has_images(&request));
+        }
         for images in [
             json!(["https://example.com/a.png"]),
+            json!(["https:example.com/a.png"]),
+            json!(["file:///tmp/a.png"]),
+            json!([""]),
+            json!(["data:image/png,AA"]),
+            json!(["data:text/plain;base64,AA"]),
+            json!(["DATA:text/plain;base64,AA"]),
             json!("data:image/png;base64,AA"),
             json!([1]),
         ] {
             let request = json!({"state": "x", "questions": question, "images": images});
             assert!(validate_request(&request)
                 .unwrap_err()
-                .contains("data URLs"));
+                .contains("or local file paths"), "{images}");
         }
         assert!(!has_images(&json!({"state": "x", "images": []})));
+    }
+
+    #[tokio::test]
+    async fn local_paths_resolve_to_data_urls() {
+        let folder =
+            std::env::temp_dir().join(format!("noullama-image-paths-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let png = folder.join("receipt.png");
+        std::fs::write(&png, [1, 2, 3]).unwrap();
+        let wav = folder.join("note.wav");
+        std::fs::write(&wav, [4, 5]).unwrap();
+        std::fs::write(folder.join("receipt.txt"), b"text").unwrap();
+        let inline = "data:image/png;base64,iVBORw0KGgo=";
+        let mut payload = json!({
+            "state": "x",
+            "images": [png.to_string_lossy(), inline],
+            "files": [wav.to_string_lossy()]
+        });
+        resolve_media_paths(&mut payload).await.unwrap();
+        assert_eq!(payload["images"][0], "data:image/png;base64,AQID");
+        assert_eq!(payload["images"][1], inline);
+        assert_eq!(payload["files"][0], "data:audio/wav;base64,BAU=");
+
+        for (key, value, needle) in [
+            ("images", folder.join("missing.png").to_string_lossy().into_owned(), "missing.png"),
+            ("images", folder.join("note.wav").to_string_lossy().into_owned(), "not a supported image file"),
+            ("files", folder.join("receipt.txt").to_string_lossy().into_owned(), "not a supported image or audio file"),
+        ] {
+            let mut payload = json!({"state": "x", key: [value]});
+            let error = resolve_media_paths(&mut payload).await.unwrap_err();
+            assert!(error.contains(needle), "{error}");
+        }
+
+        // An uppercase data URL is inline data, not a path to read.
+        let upper = "DATA:IMAGE/PNG;BASE64,AQID";
+        let mut payload = json!({"state": "x", "images": [upper]});
+        resolve_media_paths(&mut payload).await.unwrap();
+        assert_eq!(payload["images"][0], upper);
+
+        // A dotfile named ".png" still gets its extension.
+        let dotfile = folder.join(".png");
+        std::fs::write(&dotfile, [9]).unwrap();
+        let mut payload = json!({"state": "x", "images": [dotfile.to_string_lossy()]});
+        resolve_media_paths(&mut payload).await.unwrap();
+        assert_eq!(payload["images"][0], "data:image/png;base64,CQ==");
+
+        assert_eq!(data_url_bytes("data:image/png;base64,AQID"), 3);
+        assert_eq!(data_url_bytes("data:image/png;base64,AQ=="), 1);
+        assert_eq!(
+            expand_home_in("~/a.png", Some(std::ffi::OsStr::new("/home/you"))),
+            PathBuf::from("/home/you/a.png")
+        );
+        assert_eq!(expand_home_in("~/a.png", None), PathBuf::from("~/a.png"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_and_path_images_share_the_total_cap() {
+        // Over the 60 MB decoded cap on inline data alone: rejected before
+        // any path file is read (the path here does not exist).
+        let big = format!("data:image/png;base64,{}", "A".repeat(84 * 1024 * 1024));
+        let mut payload = json!({"state": "x", "images": [big, "/nonexistent/a.png"]});
+        let error = resolve_media_paths(&mut payload).await.unwrap_err();
+        assert!(error.contains("more than 60 MB"), "{error}");
+        assert_eq!(payload["images"][1], "/nonexistent/a.png", "payload untouched on error");
     }
 
     #[test]

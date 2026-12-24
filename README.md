@@ -254,7 +254,7 @@ curl http://127.0.0.1:11435/v1/systemone \
   }'
 ```
 
-- **Images:** add `"images": ["data:image/png;base64,..."]` for a model loaded with a projector.
+- **Images:** add `"images": ["data:image/png;base64,..."]` for a model loaded with a projector — or just give a local file path, `"images": ["/home/you/receipt.png"]`, and Noullama reads and inlines the file itself. Both forms can be mixed in one list; a `~/...` path starts in your home folder, and a relative path is resolved from Noullama's working directory, so an absolute path is the least surprising. Path images are limited to 20 MB each, and path files and inline data URLs together to 60 MB per request.
 - **Size limit:** a request can be at most 16 MiB.
 - **One at a time:** each model handles one request at a time, and further requests wait their turn.
 

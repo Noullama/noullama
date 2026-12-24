@@ -117,7 +117,12 @@ pub enum Failure {
 
 /// Runs one decision, adding earlier decisions when this instance's Keep
 /// context is on.
-pub async fn infer(state: &AppState, instance: &Arc<Instance>, payload: Value) -> Result<Value, String> {
+pub async fn infer(state: &AppState, instance: &Arc<Instance>, mut payload: Value) -> Result<Value, String> {
+    // Read local image paths once here, so Keep context retries below carry
+    // the same inline images instead of re-reading files that may have changed.
+    if instance.accepts_images() {
+        crate::runtime::resolve_media_paths(&mut payload).await?;
+    }
     let history = instance.context.lock().await;
     if !instance.keeps_context() {
         drop(history);

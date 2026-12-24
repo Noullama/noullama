@@ -1,5 +1,5 @@
 use crate::api_keys::{Access, Rejection};
-use crate::runtime::{validate_request, AnyError, AppState, RouteError, ANY_AVAILABLE};
+use crate::runtime::{resolve_media_paths, validate_request, AnyError, AppState, RouteError, ANY_AVAILABLE};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -346,20 +346,26 @@ async fn models(State(state): State<AppState>, Extension(access): Extension<Acce
 }
 /// Routes a decision to the loaded model its `model` field names and returns
 /// the result with the name the caller used.
-async fn infer(state: &AppState, payload: Value, access: &Access) -> Result<(Value, String), ApiError> {
+async fn infer(state: &AppState, mut payload: Value, access: &Access) -> Result<(Value, String), ApiError> {
     validate_request(&payload).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let requested = match payload.get("model") {
         None | Some(Value::Null) => None,
         Some(Value::String(model)) => Some(model.clone()),
         Some(_) => return Err(ApiError(StatusCode::BAD_REQUEST, "model must be a string.".into())),
     };
+    let any_error = |error: AnyError| match error {
+        AnyError::LoadedChecksum => loaded_checksum_error(),
+        AnyError::NoneReady(m) | AnyError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
+    };
     // `any-available` (exact) claims an idle instance of any model, waiting
     // for one when the setting says so; every other name routes as usual.
+    // Local image paths are read after routing/permissions (so a restricted
+    // key cannot probe the filesystem first) but before claiming/waiting
+    // (so a missing file is a 400, not a claimed instance that then fails).
     let claim = if requested.as_deref() == Some(ANY_AVAILABLE) {
-        state.claim_any(access).await.map_err(|error| match error {
-            AnyError::LoadedChecksum => loaded_checksum_error(),
-            AnyError::NoneReady(m) | AnyError::Busy(m) => ApiError(StatusCode::SERVICE_UNAVAILABLE, m),
-        })?
+        state.any_available_eligible(access).await.map_err(any_error)?;
+        resolve_media_paths(&mut payload).await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+        state.claim_any(access).await.map_err(any_error)?
     } else {
         let instance = state.route(requested.as_deref(), access).await.map_err(|error| match error {
             RouteError::Missing(m) => ApiError(StatusCode::BAD_REQUEST, m),
@@ -369,6 +375,10 @@ async fn infer(state: &AppState, payload: Value, access: &Access) -> Result<(Val
             RouteError::Forbidden => ApiError(StatusCode::FORBIDDEN, "API key does not allow this model.".into()),
             RouteError::Ambiguous(m) => ApiError(StatusCode::CONFLICT, m),
         })?;
+        // A text-only instance rejects images itself; do not read files first.
+        if instance.accepts_images() {
+            resolve_media_paths(&mut payload).await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+        }
         state.claim_named(&instance)
     };
     let result = state.infer_claimed(&claim, payload, access).await.map_err(key_error)?;

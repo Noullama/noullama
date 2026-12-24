@@ -23,8 +23,18 @@ const IMAGE_TYPES: &[(&str, &str)] = &[
     ("heif", "image/heif"),
     ("jxl", "image/jxl"),
 ];
+const AUDIO_TYPES: &[(&str, &str)] = &[
+    ("wav", "audio/wav"),
+    ("mp3", "audio/mpeg"),
+    ("flac", "audio/flac"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+    ("opus", "audio/opus"),
+    ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"),
+];
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
 
 #[tauri::command]
 pub async fn pick_model_file(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
@@ -60,6 +70,72 @@ pub async fn pick_image_files(window: tauri::WebviewWindow) -> Result<Vec<Picked
         .map_err(|e| e.to_string())?
 }
 
+/// Reads one media file by path, for a request's `images` (image types
+/// only) or `files` (image or audio types). MIME comes from the extension.
+/// At most `limit` bytes plus one are read, so a caller enforcing a total
+/// cap across several files can tell an over-cap read from a complete one;
+/// a single file over `MAX_IMAGE_BYTES` is refused either way.
+pub(crate) fn read_media_file(
+    path: &Path,
+    allow_audio: bool,
+    limit: u64,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let name = if name.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        name
+    };
+    // Path::extension() is None for a dotfile like ".png"; take the last
+    // dot-relative suffix from the file name instead.
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+    let mime = IMAGE_TYPES
+        .iter()
+        .chain(if allow_audio { AUDIO_TYPES.iter() } else { [].iter() })
+        .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
+        .map(|(_, mime)| *mime)
+        .ok_or_else(|| {
+            if allow_audio {
+                format!("{name} is not a supported image or audio file.")
+            } else {
+                format!("{name} is not a supported image file.")
+            }
+        })?;
+    let read_error = |error| format!("Could not read {name}: {error}");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A file can be replaced after it is named, or swapped for a FIFO.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !path.metadata().map_err(read_error)?.is_file() {
+        return Err(format!("{name} is not a regular file."));
+    }
+    let file = options.open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(format!("{name} is not a regular file."));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(format!("{name} is larger than 20 MB."));
+    }
+    let mut data = Vec::new();
+    file.take(limit.min(MAX_IMAGE_BYTES) + 1)
+        .read_to_end(&mut data)
+        .map_err(read_error)?;
+    if data.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(format!("{name} is larger than 20 MB."));
+    }
+    Ok((mime, data))
+}
+
 fn read_picked_images(paths: Vec<PathBuf>) -> Result<Vec<PickedImage>, String> {
     let mut total = 0;
     let mut images = Vec::new();
@@ -69,45 +145,9 @@ fn read_picked_images(paths: Vec<PathBuf>) -> Result<Vec<PickedImage>, String> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default();
-        let mime = IMAGE_TYPES
-            .iter()
-            .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
-            .map(|(_, mime)| *mime)
-            .ok_or_else(|| format!("{name} is not a supported image file."))?;
-        let read_error = |error| format!("Could not read {name}: {error}");
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // A file can be replaced after the chooser returns.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        #[cfg(not(target_os = "linux"))]
-        if !path.metadata().map_err(read_error)?.is_file() {
-            return Err(format!("{name} is not a regular file."));
-        }
-        let file = options.open(&path).map_err(read_error)?;
-        let metadata = file.metadata().map_err(read_error)?;
-        if !metadata.is_file() {
-            return Err(format!("{name} is not a regular file."));
-        }
-        if metadata.len() > MAX_IMAGE_BYTES {
-            return Err(format!("{name} is larger than 20 MB."));
-        }
         let remaining = MAX_TOTAL_BYTES - total;
-        let mut data = Vec::new();
-        file.take(remaining.min(MAX_IMAGE_BYTES) + 1)
-            .read_to_end(&mut data)
-            .map_err(read_error)?;
+        let (mime, data) = read_media_file(&path, false, remaining)?;
         let bytes = data.len() as u64;
-        if bytes > MAX_IMAGE_BYTES {
-            return Err(format!("{name} is larger than 20 MB."));
-        }
         if bytes > remaining {
             return Err("These images add up to more than 60 MB. Choose fewer images.".into());
         }
