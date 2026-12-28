@@ -32,7 +32,6 @@ use tokio::sync::Mutex;
 
 const FILE: &str = "web-ui.json";
 const ITERATIONS: u32 = 100_000;
-pub const MIN_PASSWORD: usize = 8;
 pub const META: &str = "<meta name=\"noullama-web-ui\" content=\"1\"/>";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -104,10 +103,8 @@ impl WebStore {
         if username.is_empty() || username.chars().count() > 64 || username.contains([':', '\n', '\r']) {
             return Err("Choose a username up to 64 characters, without a colon.".into());
         }
-        if password.chars().count() < MIN_PASSWORD {
-            return Err(format!(
-                "Choose a password of at least {MIN_PASSWORD} characters."
-            ));
+        if password.is_empty() {
+            return Err("Choose a password.".into());
         }
         if password.chars().count() > 256 {
             return Err("Choose a password of at most 256 characters.".into());
@@ -126,7 +123,12 @@ impl WebStore {
     }
     pub async fn clear_password(&self) -> Result<(), String> {
         let mut config = self.config.lock().await;
-        let candidate = WebConfig::default();
+        // Only the password goes: keep the username so setting a new
+        // password later does not silently fall back to the default name.
+        let mut candidate = config.clone();
+        candidate.enabled = false;
+        candidate.salt.clear();
+        candidate.hash.clear();
         self.save(&candidate)?;
         *config = candidate;
         Ok(())
@@ -801,7 +803,10 @@ mod tests {
     async fn password_is_argon2id_hashed_and_rechecked() {
         let (state, path) = temp_state();
         assert!(!state.web.enabled().await);
-        assert!(state.web.set_password("andrew", "short").await.is_err());
+        assert!(state.web.set_password("andrew", "").await.is_err());
+        // Any non-empty password is accepted, however short.
+        state.web.set_password("andrew", "short").await.unwrap();
+        assert!(state.web.verify("andrew", "short").await);
         state.web.set_password("andrew", "correct horse").await.unwrap();
         assert!(state.web.verify("andrew", "correct horse").await);
         assert!(!state.web.verify("andrew", "wrong horse").await);
@@ -826,6 +831,12 @@ mod tests {
         assert!(relaunched.web.enabled().await);
         relaunched.web.clear_password().await.unwrap();
         assert!(relaunched.web.set_enabled(true).await.is_err());
+        // Removing the password keeps the username (in memory and on disk),
+        // so a later password reset does not change who the user signs in as.
+        assert_eq!(relaunched.web.view().await, (false, false, "andrew".to_string()));
+        assert!(!relaunched.web.verify("andrew", "correct horse").await);
+        let after_clear = AppState::new(path.clone()).unwrap();
+        assert_eq!(after_clear.web.view().await, (false, false, "andrew".to_string()));
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -877,6 +888,7 @@ mod tests {
             "open_backups_folder",
             "quit_app",
             "request_quit",
+            "set_confirm_quit",
             "stop_runtime",
             "install_update",
             "check_for_update",

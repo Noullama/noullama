@@ -100,6 +100,7 @@ fn main() {
             runtime::dismiss_load_error,
             runtime::set_instance_suffix,
             runtime::set_fall_through,
+            runtime::set_confirm_quit,
             runtime::set_instance_aliases,
             runtime::set_any_available_when_busy,
             runtime::set_any_available_wait_ms,

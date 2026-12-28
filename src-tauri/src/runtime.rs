@@ -86,6 +86,9 @@ pub struct Settings {
     // and remove each one it replaces (see runtime_updates.rs). Changed only
     // by set_auto_update_runtime.
     pub auto_update_runtime: bool,
+    // Ask before quitting (sidebar, tray menu, window close with no tray).
+    // Changed only by set_confirm_quit.
+    pub confirm_quit: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -118,6 +121,7 @@ impl Default for Settings {
             any_available_when_busy: "reject".into(),
             any_available_wait_ms: WAIT_MS_DEFAULT,
             auto_update_runtime: true,
+            confirm_quit: true,
         }
     }
 }
@@ -1721,7 +1725,7 @@ pub async fn save_settings(
 /// switches have their own commands, so a form's copy of them (which can be
 /// stale) is ignored. `keep_context` (the default for new loads) is a load
 /// panel field and is saved from the form.
-const SERVER_OWNED: [&str; 10] = [
+const SERVER_OWNED: [&str; 11] = [
     "model_routes",
     "download_transport",
     "require_api_key",
@@ -1732,6 +1736,7 @@ const SERVER_OWNED: [&str; 10] = [
     "any_available_when_busy",
     "any_available_wait_ms",
     "auto_update_runtime",
+    "confirm_quit",
 ];
 
 /// Applies a form's changed fields over the saved settings.
@@ -2760,6 +2765,16 @@ pub async fn set_fall_through(on: bool, state: tauri::State<'_, AppState>) -> Re
 
 pub async fn change_fall_through(state: &AppState, on: bool) -> Result<(), String> {
     update_settings(state, |s| { s.fall_through_to_other_instances = on; Ok(()) }).await
+}
+
+/// The Settings tab's "Confirm before quitting".
+#[tauri::command]
+pub async fn set_confirm_quit(on: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    change_confirm_quit(state.inner(), on).await
+}
+
+pub async fn change_confirm_quit(state: &AppState, on: bool) -> Result<(), String> {
+    update_settings(state, |s| { s.confirm_quit = on; Ok(()) }).await
 }
 
 /// Graphics memory in use, overall and per loaded model.
@@ -4081,6 +4096,11 @@ mod tests {
         check(&AppState::new(base.clone()).unwrap().settings.lock().await.clone());
         assert_eq!(save_from_editor(&state, form(json!({"nope": 1}))).await.unwrap_err(), "Unknown setting \"nope\".");
         assert!(save_from_editor(&state, form(json!({"context_size": "big"}))).await.unwrap_err().starts_with("Invalid settings"));
+        // Confirm-before-quitting persists, and a stale form copy is ignored.
+        change_confirm_quit(&state, false).await.unwrap();
+        save_from_editor(&state, form(json!({"confirm_quit": true}))).await.unwrap();
+        assert!(!state.settings.lock().await.confirm_quit);
+        assert!(!AppState::new(base.clone()).unwrap().settings.lock().await.confirm_quit);
         std::fs::remove_dir_all(base).unwrap();
     }
 

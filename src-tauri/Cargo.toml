@@ -37,6 +37,7 @@ serde_norway = "0.9.42"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", features = ["file_chooser", "raw_handle", "wayland"] }
+webkit2gtk = { version = "2", features = ["v2_38"] }
 raw-window-handle = "0.6"
 dbus = "0.9"
 libloading = "0.7"

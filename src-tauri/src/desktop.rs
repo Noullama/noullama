@@ -33,8 +33,16 @@ pub fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn request_quit(app: tauri::AppHandle) {
-    app.state::<AppState>()
+pub async fn request_quit(app: tauri::AppHandle) {
+    let state = app.state::<AppState>().inner().clone();
+    // Confirmation switched off in Settings: quit at once, no dialog.
+    let confirm = state.settings.lock().await.confirm_quit;
+    if !confirm {
+        state.app.quit_confirmation.store(false, Ordering::SeqCst);
+        request_exit(&app, 0);
+        return;
+    }
+    state
         .app
         .quit_confirmation
         .store(true, Ordering::SeqCst);
@@ -89,9 +97,11 @@ fn open_window(app: &tauri::AppHandle) -> bool {
     true
 }
 
-/// Closes the desktop window for good (its WebKit process goes with it)
-/// while the app itself — models, API, downloads and the browser
-/// interface — keeps running in the tray. `destroy` skips the
+/// Closes the desktop window for good while the app itself — models,
+/// API, downloads and the browser interface — keeps running in the tray.
+/// On Linux the WebKit web process is terminated explicitly first:
+/// destroying the window only drops the GTK widget, and the pooled web
+/// process would otherwise linger for the next window. `destroy` skips the
 /// close-requested handler, so no quit prompt and no hide-to-tray; the
 /// last-window exit request it causes is absorbed via
 /// `AppControl::ui_exited` in main.rs.
@@ -99,6 +109,11 @@ fn exit_application_ui(app: &tauri::AppHandle) {
     let state = app.state::<AppState>().inner().clone();
     state.app.ui_exited.store(true, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "linux")]
+        let _ = window.with_webview(|webview| {
+            use webkit2gtk::WebViewExt;
+            webview.inner().terminate_web_process();
+        });
         let _ = window.destroy();
     }
     tauri::async_runtime::spawn(async move {
@@ -169,7 +184,10 @@ pub fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
                 open_window(app);
             }
             "exit-ui" => exit_application_ui(app),
-            "quit" => request_quit(app.clone()),
+            "quit" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { request_quit(app).await; });
+            }
             _ => {}
         })
         .build(app)?;
@@ -191,7 +209,8 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             api.prevent_close();
         } else if !state.app.exiting.load(Ordering::SeqCst) {
             api.prevent_close();
-            request_quit(window.app_handle().clone());
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn(async move { request_quit(app).await; });
         }
     }
 }
