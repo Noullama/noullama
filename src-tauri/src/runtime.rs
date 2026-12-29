@@ -29,7 +29,7 @@ pub struct Settings {
     pub mtp: bool,
     pub mtp_path: String,
     // How decisions are read: "auto" (from the GGUF's metadata), "native"
-    // (llama.cpp's /v1/systemone) or "winnow" (Winnow's prompt layout).
+    // (llama.cpp's /v1/systemone), "winnow", or "winnow-qwen".
     // The UI labels them "Auto", "Built-in" and "Non-native model".
     pub decision_mode: String,
     pub context_size: u32,
@@ -415,10 +415,10 @@ impl Instance {
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
-    /// Whether this instance reads images: native instances do, prompt-layout
-    /// (readout) ones are text only and reject images before any file is read.
+    /// Whether to resolve media paths before dispatch. Native runtimes check
+    /// their own media support. Prompted decisions need a loaded projector.
     pub(crate) fn accepts_images(&self) -> bool {
-        self.session.readout.get().is_none()
+        self.session.readout.get().is_none() || !self.settings.mmproj_path.is_empty()
     }
     pub fn path(&self) -> &str {
         &self.settings.model_path
@@ -1042,7 +1042,10 @@ impl AppState {
         let session = instance.session.clone();
         if let Some(readout) = session.readout.get() {
             if has_images(&payload) {
-                return Err(Other("Images are not supported for this model yet: it is read by prompting the model, which is text only.".into()));
+                if !instance.accepts_images() {
+                    return Err(Other("To use images with this model, load it with its matching multimodal projector (mmproj).".into()));
+                }
+                resolve_media_paths(&mut payload).await.map_err(Other)?;
             }
             let server = crate::decision::Server { client: &self.local_client, port: session.port, key: &session.key };
             let redact = |e: String| e.replace(&session.key, "[redacted]");
@@ -1442,11 +1445,11 @@ pub fn validate_result(payload: &Value, result: &Value) -> Result<(), String> {
 fn ready_layout(mode: &str, resolved: Option<crate::decision::Layout>, advertised: bool) -> Result<crate::decision::Layout, String> {
     use crate::decision::Layout;
     match mode {
-        "winnow" => Ok(Layout::Winnow),
+        "winnow" | "winnow-qwen" => Ok(Layout::Winnow),
         "native" => if advertised {
             Ok(Layout::Native)
         } else {
-            Err("Runtime did not advertise built-in decision support. Use a decision GGUF and a compatible llama.cpp build, or set Decision mode to Auto in Loading.".into())
+            Err("Runtime did not advertise built-in decision support for this model. In Loading, choose Auto or Non-native model, or select a llama.cpp build that serves built-in decisions for this GGUF.".into())
         },
         _ => {
             if advertised {
@@ -2540,7 +2543,7 @@ async fn prepare_and_poll(state: &AppState, instance: &Arc<Instance>, checked_de
                 });
                 let resolved = crate::decision::resolve(&settings.decision_mode, &settings.model_path);
                 let layout = ready_layout(&settings.decision_mode, resolved, native)?;
-                if settings.decision_mode != "winnow"
+                if !matches!(settings.decision_mode.as_str(), "winnow" | "winnow-qwen")
                     && layout == crate::decision::Layout::Winnow
                     && resolved == Some(crate::decision::Layout::Native)
                 {
@@ -2551,22 +2554,33 @@ async fn prepare_and_poll(state: &AppState, instance: &Arc<Instance>, checked_de
                 if layout == crate::decision::Layout::Winnow && session.readout.get().is_none() {
                     let server = crate::decision::Server { client: &state.local_client, port: session.port, key: &session.key };
                     let profile = crate::decision::profile(&settings.model_path);
-                    let thought = match profile.thought {
-                        Some(thought) => thought,
-                        None => crate::decision::template_has_thought(
-                            server.props().await?["chat_template"].as_str().unwrap_or_default(),
-                        ),
+                    let props = if profile.thought.is_none() || !settings.mmproj_path.is_empty() {
+                        server.props().await?
+                    } else {
+                        Value::Null
                     };
+                    let chat_template = props["chat_template"].as_str().unwrap_or_default();
+                    let thought = profile.thought.unwrap_or_else(|| crate::decision::template_has_thought(chat_template));
+                    let use_chat_template_for_media = !chat_template.is_empty() && !chat_template.contains("<|turn>");
+                    let qwen_prompt = settings.decision_mode == "winnow-qwen";
+                    // Recent builds choose a marker at startup. Older builds
+                    // use the MTMD default and omit it from /props.
+                    let media_marker = props["media_marker"].as_str().filter(|marker| !marker.is_empty())
+                        .unwrap_or(crate::decision::DEFAULT_MEDIA_MARKER).to_owned();
                     let labels = server.labels().await?;
                     state
                         .log(format!(
-                            "{prefix}Reading decisions through the {} layout ({}, temperature {}, {} labels).",
-                            crate::decision::LAYOUT, profile.model, profile.temperature, labels.len()
+                            "{prefix}Reading decisions through the {} layout ({}, temperature {}, {} labels{}).",
+                            crate::decision::LAYOUT, profile.model, profile.temperature, labels.len(),
+                            if qwen_prompt { ", Qwen-style prompts" } else { "" }
                         ))
                         .await;
                     let _ = session.readout.set(crate::decision::Readout {
                         profile,
                         thought,
+                        media_marker,
+                        use_chat_template_for_media,
+                        qwen_prompt,
                         labels,
                         context: settings.context_size as usize,
                     });
@@ -3365,6 +3379,7 @@ mod tests {
         // Forced modes are honoured exactly as before.
         assert_eq!(ready_layout("winnow", Some(Layout::Winnow), true).unwrap(), Layout::Winnow);
         assert_eq!(ready_layout("winnow", Some(Layout::Winnow), false).unwrap(), Layout::Winnow);
+        assert_eq!(ready_layout("winnow-qwen", Some(Layout::Native), true).unwrap(), Layout::Winnow);
         assert_eq!(ready_layout("native", Some(Layout::Native), true).unwrap(), Layout::Native);
         assert!(ready_layout("native", Some(Layout::Native), false).unwrap_err().contains("did not advertise"));
     }
@@ -3944,6 +3959,44 @@ mod tests {
         assert_eq!(state.infer_on(&instance, request).await.unwrap()["answers"], result["answers"]);
         state.shutdown().await;
         std::fs::remove_dir_all(base).ok();
+    }
+
+    /// Run with NOULLAMA_RUNTIME, NOULLAMA_VISION_MODEL, NOULLAMA_VISION_PROJECTOR,
+    /// NOULLAMA_RED_IMAGE and NOULLAMA_BLUE_IMAGE (solid color images).
+    #[tokio::test]
+    #[ignore]
+    async fn prompted_vision_distinguishes_images_on_a_real_runtime() {
+        let base = std::env::temp_dir().join(format!("noullama-vision-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(base.clone()).unwrap();
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        {
+            let mut settings = state.settings.lock().await;
+            settings.runtime_path = std::env::var("NOULLAMA_RUNTIME").unwrap();
+            settings.cpu_runtime_path = settings.runtime_path.clone();
+            settings.model_path = std::env::var("NOULLAMA_VISION_MODEL").unwrap();
+            settings.mmproj_path = std::env::var("NOULLAMA_VISION_PROJECTOR").unwrap();
+            settings.decision_mode = "winnow".into();
+            settings.device = "CPU".into();
+            settings.sha256_check = "off".into();
+            settings.runtime_port = port;
+        }
+        let id = load_model_in(&state, None).await.unwrap();
+        let instance = wait_until_ready(&state, &id, 300).await;
+        assert_eq!(instance.model().layout.as_deref(), Some("winnow-v1"));
+        let mut results = Vec::new();
+        for (color, image_var) in [("red", "NOULLAMA_RED_IMAGE"), ("blue", "NOULLAMA_BLUE_IMAGE")] {
+            let request = json!({"state": "", "images": [std::env::var(image_var).unwrap()], "questions": {
+                "color": {"type": "choice", "instructions": "What is the main color in the image?", "criteria": {"red": null, "blue": null}}
+            }});
+            results.push((color, state.infer_on(&instance, request).await));
+        }
+        state.shutdown().await;
+        let logs = state.logs.lock().await.clone();
+        remove_once_released(&base).await;
+        for (color, result) in results {
+            let result = result.unwrap_or_else(|e| panic!("{color}: {e}\n{logs:#?}"));
+            assert_eq!(result["answers"]["color"]["choice"], color, "{result}");
+        }
     }
 
     #[test]

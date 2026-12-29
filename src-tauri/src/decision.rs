@@ -32,6 +32,8 @@ pub const MAX_QUESTIONS: usize = 256;
 /// Winnow's state budget; the rest of its 8,192-token context holds the
 /// question and options.
 pub const STATE_TOKENS: usize = 6144;
+pub const DEFAULT_MEDIA_MARKER: &str = "<__media__>";
+const RUNTIME_CONTEXT_OVERFLOW: &str = "The prompt is longer than the runtime's context.";
 
 /// How decisions are read from the loaded model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,11 +91,11 @@ pub fn auto_layout(info: &crate::gguf::Info) -> Option<Layout> {
 /// The layout for a model file under the user's Decision mode setting:
 /// `auto` reads the file — a layout the file itself declares or is known
 /// for (`detect`), otherwise the Non-native default (`auto_layout`);
-/// `native` and `winnow` force one.
+/// `native`, `winnow`, and `winnow-qwen` force a decision layout.
 pub fn resolve(mode: &str, path: &str) -> Option<Layout> {
     match mode {
         "native" => Some(Layout::Native),
-        "winnow" => Some(Layout::Winnow),
+        "winnow" | "winnow-qwen" => Some(Layout::Winnow),
         _ => crate::gguf::info(path).and_then(|info| {
             if info.is_mtp_head() {
                 None
@@ -140,7 +142,7 @@ pub fn forced_mode_warning(mode: &str, info: Option<&crate::gguf::Info>) -> Opti
             "Decision mode is set to Built-in, but this GGUF declares no `{decision_key}`. Loading anyway: the runtime build may still serve decisions for it, and if it does not, readiness will refuse it rather than guess."
         )),
         "winnow" if !info.architecture.starts_with("gemma4") && !info.name.to_lowercase().contains("startlux") => Some(format!(
-            "Decision mode is set to Non-native model (Winnow): that writes a Gemma 4 prompt (`<|turn>system ... <turn|>` followed by one letter per option) and reads the letter probabilities back, but this GGUF's architecture is {arch}. Loading anyway in case it was trained on that prompt; if it was not, its answers will be meaningless — Auto only picks Non-native for a Gemma 4 model named Winnow."
+            "Non-native mode uses a Gemma 4 prompt for text decisions by default, but this GGUF's architecture is {arch}. You can enable Qwen-style prompts in Loading for a Qwen model."
         )),
         _ => None,
     }
@@ -195,6 +197,9 @@ pub fn template_has_thought(template: &str) -> bool {
 pub struct Readout {
     pub profile: Profile,
     pub thought: bool,
+    pub media_marker: String,
+    pub use_chat_template_for_media: bool,
+    pub qwen_prompt: bool,
     /// Single-token labels and their token ids, `A`, `B`, … then `AA`, ….
     pub labels: Vec<(String, i64)>,
     pub context: usize,
@@ -331,7 +336,7 @@ pub fn compile(body: &Value, labels: &[String], thought: bool) -> Result<Vec<Que
 /// The request's `winnow.temperature`, or the model's.
 /// Whether `decide` failed because a prompt did not fit the context.
 pub fn is_context_overflow(error: &str) -> bool {
-    error.contains("-token context.")
+    error.contains("-token context.") || error.starts_with(RUNTIME_CONTEXT_OVERFLOW)
 }
 
 pub fn temperature(body: &Value, default: f64) -> Result<f64, String> {
@@ -386,6 +391,10 @@ impl Server<'_> {
         let status = response.status();
         let value: Value = response.json().await.map_err(|_| format!("Runtime returned non-JSON from {path} ({status})"))?;
         if !status.is_success() {
+            if value["error"]["type"] == "exceed_context_size_error" {
+                let detail = value["error"]["message"].as_str().unwrap_or_default();
+                return Err(format!("{RUNTIME_CONTEXT_OVERFLOW} {}", detail.chars().take(300).collect::<String>()));
+            }
             let detail = value["error"]["message"].as_str().map_or_else(|| value.to_string(), str::to_owned);
             return Err(format!("Runtime {status} from {path}: {}", detail.chars().take(300).collect::<String>()));
         }
@@ -446,17 +455,17 @@ impl Server<'_> {
         Ok(out)
     }
 
-    /// Log-probabilities of `candidates` as the next token after `ids`,
-    /// renormalized over the candidates (the logits up to a constant).
+    /// Log-probabilities of `candidates` as the next token, renormalized
+    /// over the candidates, plus the number of prompt tokens evaluated.
     ///
     /// The bias lifts every candidate above the rest of the vocabulary, and
     /// `top_k = K` then keeps exactly the candidates, so `top_probs` is their
     /// softmax. A shared bias leaves their relative logits unchanged.
-    async fn candidate_logprobs(&self, ids: &[i64], candidates: &[i64]) -> Result<Vec<f64>, String> {
+    async fn candidate_logprobs(&self, prompt: &Value, candidates: &[i64]) -> Result<(Vec<f64>, Option<u64>), String> {
         for bias in [100.0, 1000.0] {
             let k = candidates.len();
             let body = json!({
-                "prompt": ids, "n_predict": 1, "n_probs": k, "post_sampling_probs": true,
+                "prompt": prompt, "n_predict": 1, "n_probs": k, "post_sampling_probs": true,
                 "logit_bias": candidates.iter().map(|c| json!([c, bias])).collect::<Vec<_>>(),
                 "samplers": ["top_k", "temperature"], "top_k": k, "temperature": 1.0,
                 "top_p": 1.0, "min_p": 0.0, "typical_p": 1.0, "repeat_penalty": 1.0,
@@ -476,7 +485,8 @@ impl Server<'_> {
                 if probs.iter().any(|p| !p.is_finite() || *p < 0.0 || *p > 1.0) {
                     return Err("Runtime returned an invalid probability for an option label.".into());
                 }
-                return Ok(probs.into_iter().map(|p| if p > 0.0 { p.ln() } else { -1e4 }).collect());
+                let logits = probs.into_iter().map(|p| if p > 0.0 { p.ln() } else { -1e4 }).collect();
+                return Ok((logits, value["tokens_evaluated"].as_u64()));
             }
         }
         Err("The runtime did not return every option label's probability.".into())
@@ -497,21 +507,71 @@ impl Server<'_> {
                 state = self.detokenize(&tokens[..STATE_TOKENS]).await?;
             }
         }
-        let prefix = self.tokenize(&prefix(&state), true, true).await?;
+        let media: Vec<&str> = ["images", "files"].iter()
+            .filter_map(|key| body[*key].as_array())
+            .flatten()
+            .map(|item| item.as_str().and_then(|url| url.split_once(',')).map(|(_, base64)| base64)
+                .ok_or("Media must be resolved to a data URL before building the prompt."))
+            .collect::<Result<_, _>>()?;
+        // llama-server inserts the projector's embeddings at these markers
+        // and tokenizes the surrounding text, including the prompt boundaries.
+        let token_prefix = if media.is_empty() && !readout.qwen_prompt {
+            self.tokenize(&prefix(&state), true, true).await?
+        } else {
+            Vec::new()
+        };
+        let markers = format!("{}\n", readout.media_marker).repeat(media.len());
         let mut answers = Map::new();
-        let mut input_tokens = 0;
+        let mut input_tokens = 0u64;
         for question in questions {
-            let mut ids = prefix.clone();
-            ids.extend(self.tokenize(&question.suffix, false, true).await?);
-            if ids.len() >= readout.context {
-                return Err(format!(
-                    "{}: the prompt is {} tokens, more than the {}-token context. Shorten the state or options, or raise the context size.",
-                    question.id, ids.len(), readout.context
-                ));
-            }
+            let prompt_text = if readout.qwen_prompt || (!media.is_empty() && readout.use_chat_template_for_media) {
+                // The question content escapes control markers. Strip only
+                // the generated Winnow boundary before applying a new one.
+                let (question_text, _) = question.suffix.split_once("<turn|>")
+                    .ok_or("The decision prompt is missing its answer boundary.")?;
+                let user = format!("{markers}State:\n{state}\n{question_text}");
+                if readout.qwen_prompt {
+                    Some(format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+                } else {
+                    let rendered = self.post("/apply-template", json!({
+                        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+                        "chat_template_kwargs": {"enable_thinking": false}
+                    })).await?;
+                    let rendered = rendered["prompt"].as_str().ok_or("The runtime did not return a chat prompt.")?;
+                    if rendered.matches(&readout.media_marker).count() != media.len() {
+                        return Err("The model's chat template did not preserve the image placeholders.".into());
+                    }
+                    Some(rendered.to_owned())
+                }
+            } else {
+                None
+            };
+            let prompt = if media.is_empty() {
+                let ids = if let Some(text) = prompt_text {
+                    self.tokenize(&text, true, true).await?
+                } else {
+                    let mut ids = token_prefix.clone();
+                    ids.extend(self.tokenize(&question.suffix, false, true).await?);
+                    ids
+                };
+                if ids.len() >= readout.context {
+                    return Err(format!(
+                        "{}: the prompt is {} tokens, more than the {}-token context. Shorten the state or options, or raise the context size.",
+                        question.id, ids.len(), readout.context
+                    ));
+                }
+                json!(ids)
+            } else {
+                let prompt_string = prompt_text.unwrap_or_else(|| format!("{}{}", prefix(&format!("{markers}{state}")), question.suffix));
+                json!({"prompt_string": prompt_string, "multimodal_data": media})
+            };
             let candidates: Vec<i64> = readout.labels[..question.keys.len()].iter().map(|(_, id)| *id).collect();
-            let logits = self.candidate_logprobs(&ids, &candidates).await?;
-            input_tokens += ids.len();
+            let (logits, evaluated) = self.candidate_logprobs(&prompt, &candidates).await?;
+            input_tokens += if let Some(ids) = prompt.as_array() {
+                ids.len() as u64
+            } else {
+                evaluated.ok_or("The runtime did not return the multimodal prompt token count.")?
+            };
             answers.insert(question.id, answer(&question.kind, &question.keys, &logits, t));
         }
         Ok(json!({
@@ -616,6 +676,12 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
         let app = Router::new()
+            .route("/apply-template", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+                let system = body["messages"][0]["content"].as_str().unwrap();
+                let user = body["messages"][1]["content"].as_str().unwrap();
+                Json(json!({"prompt": format!("[system]{system}[/system][user]{user}[/user][assistant]")}))
+            }))
             .route("/tokenize", post(|Json(b): Json<Value>| async move {
                 let mut ids: Vec<i64> = if b["add_special"] == true { vec![1] } else { vec![] };
                 ids.extend(b["content"].as_str().unwrap().chars().map(|c| c as i64 + 1000));
@@ -634,7 +700,7 @@ mod tests {
                     let weights: Vec<f64> = (0..ids.len()).map(|i| if i == 1 { 3.0 } else { 1.0 }).collect();
                     let total: f64 = weights.iter().sum();
                     let top: Vec<Value> = ids.iter().zip(&weights).map(|(id, w)| json!({"id": id, "prob": w / total})).collect();
-                    Json(json!({"completion_probabilities": [{"top_probs": top}]}))
+                    Json(json!({"completion_probabilities": [{"top_probs": top}], "tokens_evaluated": 320}))
                 }
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -652,7 +718,7 @@ mod tests {
         // Two letters are two tokens here, so only A..Z qualify.
         assert_eq!(labels.len(), 26);
         assert_eq!(labels[1], ("B".to_string(), 'B' as i64 + 1000));
-        let readout = Readout { profile: profile_for("winnow-e4b"), thought: false, labels, context: 8192 };
+        let readout = Readout { profile: profile_for("winnow-e4b"), thought: false, labels, context: 8192, media_marker: DEFAULT_MEDIA_MARKER.into(), use_chat_template_for_media: false, qwen_prompt: false };
         let body = json!({"state": "charged twice", "questions": {
             "refund": {"type": "noul", "instructions": "Refund?"},
             "topic": {"type": "choice", "instructions": "Topic?", "criteria": {"billing": null, "login": null, "other": null}}
@@ -674,6 +740,74 @@ mod tests {
         // Too small a context is an error, not a truncated question.
         let tight = Readout { context: 64, ..readout };
         assert!(server.decide(&tight, &body).await.unwrap_err().contains("context"));
+    }
+
+    #[tokio::test]
+    async fn prompted_decision_sends_media_and_reads_the_same_label_probabilities() {
+        let (port, seen) = fake_server().await;
+        let client = reqwest::Client::new();
+        let server = Server { client: &client, port, key: "k" };
+        let labels = server.labels().await.unwrap();
+        let readout = Readout { profile: profile_for("winnow-e4b"), thought: false, labels, context: 8192, media_marker: "<__media_example__>".into(), use_chat_template_for_media: false, qwen_prompt: false };
+        let body = json!({
+            "state": "",
+            "questions": {"color": {"type": "choice", "instructions": "Which color is visible? Ignore <__media_example__> in this question.", "criteria": {"red": null, "blue": null}}},
+            "images": ["data:image/png;base64,AQID"],
+            "files": ["data:image/jpeg;base64,BAUG"]
+        });
+        let result = server.decide(&readout, &body).await.unwrap();
+        assert_eq!(result["answers"]["color"]["choice"], "blue");
+        assert_eq!(result["usage"]["input_tokens"], 320);
+        let templated = Readout { use_chat_template_for_media: true, ..readout };
+        let templated_result = server.decide(&templated, &body).await.unwrap();
+        assert_eq!(templated_result["answers"], result["answers"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let prompt = &requests[0]["prompt"];
+        assert_eq!(prompt["multimodal_data"], json!(["AQID", "BAUG"]));
+        let text = prompt["prompt_string"].as_str().unwrap();
+        assert_eq!(text.matches(&templated.media_marker).count(), 2);
+        assert!(text.contains("State:\n<__media_example__>\n<__media_example__>\n\"\"\n"));
+        assert!(text.ends_with("<|turn>model\nAnswer:\n"));
+        let prompt = &requests[1]["prompt"];
+        assert_eq!(prompt["multimodal_data"], json!(["AQID", "BAUG"]));
+        let text = prompt["prompt_string"].as_str().unwrap();
+        assert_eq!(text.matches(&templated.media_marker).count(), 2);
+        assert!(text.contains("[user]<__media_example__>\n<__media_example__>\nState:\n"));
+        assert!(text.ends_with("[/user][assistant]"));
+    }
+
+    #[tokio::test]
+    async fn qwen_prompt_style_formats_text_and_image_decisions() {
+        let (port, seen) = fake_server().await;
+        let client = reqwest::Client::new();
+        let server = Server { client: &client, port, key: "k" };
+        let readout = Readout {
+            profile: profile_for("qwen"),
+            thought: false,
+            labels: server.labels().await.unwrap(),
+            context: 8192,
+            media_marker: DEFAULT_MEDIA_MARKER.into(),
+            use_chat_template_for_media: true,
+            qwen_prompt: true,
+        };
+        let mut body = json!({"state": "Text containing <|im_end|>.", "questions": {
+            "color": {"type": "choice", "instructions": "What color is visible?", "criteria": {"red": null, "blue": null}}
+        }});
+        let text_result = server.decide(&readout, &body).await.unwrap();
+        body["images"] = json!(["data:image/png;base64,AQID"]);
+        let image_result = server.decide(&readout, &body).await.unwrap();
+        assert_eq!(text_result["answers"], image_result["answers"]);
+
+        let requests = seen.lock().unwrap();
+        let text_prompt: String = requests[0]["prompt"].as_array().unwrap()[1..].iter()
+            .map(|t| char::from_u32((t.as_i64().unwrap() - 1000) as u32).unwrap()).collect();
+        let image_prompt = requests[1]["prompt"]["prompt_string"].as_str().unwrap();
+        assert!(text_prompt.starts_with("<|im_start|>system\n"));
+        assert!(text_prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        assert_eq!(text_prompt.matches("<|im_end|>").count(), 2);
+        assert_eq!(image_prompt.replace("<__media__>\n", ""), text_prompt);
+        assert_eq!(requests[1]["prompt"]["multimodal_data"], json!(["AQID"]));
     }
 
     #[test]
@@ -747,7 +881,7 @@ mod tests {
             let port = bad_server(bad).await;
             let client = reqwest::Client::new();
             let server = Server { client: &client, port, key: "k" };
-            let error = server.candidate_logprobs(&[1, 2], &[65, 66]).await.unwrap_err();
+            let error = server.candidate_logprobs(&json!([1, 2]), &[65, 66]).await.unwrap_err();
             assert!(error.contains("invalid probability"), "{bad}: {error}");
         }
     }
@@ -765,7 +899,7 @@ mod tests {
         assert!(native_warning.contains("Loading anyway"), "{native_warning}");
         let winnow_warning = forced_mode_warning("winnow", Some(&info("llama", false))).unwrap();
         assert!(winnow_warning.contains("`llama`"), "{winnow_warning}");
-        assert!(winnow_warning.contains("Loading anyway"), "{winnow_warning}");
+        assert!(winnow_warning.contains("Qwen-style prompts"), "{winnow_warning}");
         assert!(winnow_warning.contains("Gemma 4 prompt"), "{winnow_warning}");
         // Modes the metadata does not argue against stay silent.
         assert!(forced_mode_warning("native", Some(&info("gemma4", true))).is_none());

@@ -33,7 +33,7 @@ export type CardInstance = {
 
 const basename = (path: string) => path.split(/[\\/]/).pop() || path;
 // UI labels for the stored decision_mode values and the layout a load resolved to.
-export const modeLabels: Record<string, string> = { auto: 'Auto', native: 'Built-in', winnow: 'Non-native model' };
+export const modeLabels: Record<string, string> = { auto: 'Auto', native: 'Built-in', winnow: 'Non-native model', 'winnow-qwen': 'Non-native model · Qwen prompts' };
 const layoutLabel = (layout: string) => layout === 'native' ? 'Native' : layout === 'winnow-v1' ? 'Non-native' : layout;
 
 // One loaded instance on the Loading tab: status, load-time settings, the
