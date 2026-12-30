@@ -962,31 +962,35 @@ pub async fn search_models(
     gpu_layers: i32,
     state: tauri::State<'_, AppState>,
 ) -> Result<Value, String> {
-    // A search shows everything the Hub returns for the term, GGUF or not,
-    // decision model or not. The gguf+decision-model restriction applies
-    // only to browse_models (the no-query listing).
-    let url = reqwest::Url::parse_with_params(
-        "https://huggingface.co/api/models",
-        &[
-            ("search", query.as_str()),
-            ("limit", "40"),
-            ("sort", "lastModified"),
-            ("direction", "-1"),
-            ("full", "true"),
-            ("blobs", "true"),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut found = Vec::new();
     let hardware = crate::hardware::hardware();
-    let models = hub_get(&state, url.as_str()).await?;
-    Ok(Value::Array(
-        models
+    for tag in ["decision", "decision-model", "system-one"] {
+        let url = reqwest::Url::parse_with_params(
+            "https://huggingface.co/api/models",
+            &[
+                ("search", query.as_str()),
+                ("filter", tag),
+                ("limit", "40"),
+                ("sort", "lastModified"),
+                ("direction", "-1"),
+                ("full", "true"),
+                ("blobs", "true"),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let models = hub_get(&state, url.as_str()).await?;
+        for model in models
             .as_array()
             .ok_or("Unexpected Hub response")?
             .iter()
-            .map(|m| search_card(m, context_size, gpu_layers, hardware))
-            .collect(),
-    ))
+            .filter(|m| decision_metadata(m))
+        {
+            if !found.iter().any(|m: &Value| m["id"] == model["id"]) {
+                found.push(search_card(model, context_size, gpu_layers, hardware));
+            }
+        }
+    }
+    Ok(Value::Array(found))
 }
 
 /// The Hub's GGUF decision-model listing (the website's
