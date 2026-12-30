@@ -124,6 +124,7 @@ fn main() {
             presets::delete_preset,
             files::pick_model_file,
             files::pick_image_files,
+            files::encode_image_file,
             files::reveal_model_file,
             updates::update_state,
             updates::set_update_prefs,

@@ -3,13 +3,14 @@ import React, { useRef } from 'react';
 import { ImageSquareIcon as ImagePlus } from '@phosphor-icons/react/dist/icons/ImageSquare';
 import { ArrowsClockwiseIcon as RefreshCw } from '@phosphor-icons/react/dist/icons/ArrowsClockwise';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
+import { invoke } from './backend';
 
-// `url` is the full data URL for sending; it stays empty while `file` is
-// set (a deferred File, materialized by attachmentUrl at send time).
-// `thumb` is a small JPEG for the strip, so the full-resolution original
-// is never rendered at thumbnail size.
-export type Attachment = { name: string; url: string; bytes: number; thumb: string; file?: File };
-export type PickedImage = { name: string; mime: string; data: string };
+// `url` is the full data URL for sending; it stays empty while `file` or
+// `path` is set (deferred bytes, materialized by attachmentUrl at send
+// time). `thumb` is a small JPEG for the strip, so the full-resolution
+// original is never rendered at thumbnail size.
+export type Attachment = { name: string; url: string; bytes: number; thumb: string; file?: File; path?: string };
+export type PickedImage = { name: string; mime: string; data?: string | null; path?: string | null; bytes?: number; thumb?: string | null };
 
 // llama.cpp decodes images with stb_image; anything else the webview can show
 // (WebP, AVIF, SVG) is redrawn as PNG before it is sent.
@@ -32,29 +33,72 @@ const canvasBlob = (canvas: HTMLCanvasElement, type: string, quality?: number) =
 // Small JPEG for the thumbnail strip. Rendering the full-size original in
 // a 72px thumb makes the webview keep a full-resolution bitmap, which
 // lags badly on 25 MB+ photos.
-async function thumbnail(source: HTMLImageElement): Promise<string> {
-  const { naturalWidth: width, naturalHeight: height } = source;
+//
+// Measured in WebKitGTK at 7680x3264: HTMLImageElement decode blocks the
+// main thread ~550ms, while createImageBitmap decodes off-thread (max
+// frame gap 27ms) and its resize is another 57ms. So thumbnails are made
+// from bitmaps, never via Image.decode() of the full image.
+const thumbnailSize = (width: number, height: number) => {
+  const scale = Math.min(1, 320 / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+};
+
+async function drawThumbnail(source: CanvasImageSource, width: number, height: number): Promise<string> {
   if (!width || !height) return '';
   try {
-    const scale = Math.min(1, 320 / Math.max(width, height));
+    const size = thumbnailSize(width, height);
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(width * scale));
-    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.width = size.width; canvas.height = size.height;
     const context = canvas.getContext('2d')!;
     context.fillStyle = '#fff';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    context.fillRect(0, 0, size.width, size.height);
+    context.drawImage(source, 0, 0, size.width, size.height);
     const blob = await canvasBlob(canvas, 'image/jpeg', 0.85);
     return blob ? await readAsDataUrl(blob) : '';
   } catch { return ''; }
 }
 
+async function thumbnailBitmap(bitmap: ImageBitmap): Promise<string> {
+  const size = thumbnailSize(bitmap.width, bitmap.height);
+  try {
+    const small = await createImageBitmap(bitmap, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: 'high' });
+    try { return await drawThumbnail(small, bitmap.width, bitmap.height); } finally { small.close(); }
+  } catch { return drawThumbnail(bitmap, bitmap.width, bitmap.height); }
+}
+
+async function thumbnailFromImage(image: HTMLImageElement): Promise<string> {
+  if (!image.naturalWidth || !image.naturalHeight) return '';
+  try {
+    const bitmap = await createImageBitmap(image);
+    try { return await thumbnailBitmap(bitmap); } finally { bitmap.close(); }
+  } catch { return drawThumbnail(image, image.naturalWidth, image.naturalHeight); }
+}
+
+async function thumbnailFromBlob(blob: Blob): Promise<string> {
+  try {
+    const bitmap = await createImageBitmap(blob);
+    try { return await thumbnailBitmap(bitmap); } finally { bitmap.close(); }
+  } catch {
+    const url = URL.createObjectURL(blob);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      return thumbnailFromImage(image);
+    } catch { return ''; } finally { URL.revokeObjectURL(url); }
+  }
+}
+
+// Fallback only (formats the backend picker could not decode).
 async function thumbnailFromUrl(url: string): Promise<string> {
   const image = new Image();
   image.src = url;
   try { await image.decode(); } catch { return ''; }
-  return thumbnail(image);
+  return thumbnailFromImage(image);
 }
+
+// Let the spinner keep animating between files in a batch.
+const nextFrame = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 async function toPng(url: string, name: string) {
   const image = new Image();
@@ -65,7 +109,7 @@ async function toPng(url: string, name: string) {
   const canvas = document.createElement('canvas');
   canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
   canvas.getContext('2d')!.drawImage(image, 0, 0);
-  const thumb = await thumbnail(image);
+  const thumb = await thumbnailFromImage(image);
   // toBlob encodes without blocking the UI the way toDataURL does on a
   // full-size canvas (seconds of freeze on large photos).
   const blob = await canvasBlob(canvas, 'image/png');
@@ -78,34 +122,76 @@ const dataUrlBytes = (url: string) => {
   return (url.length - url.indexOf(',') - 1) * 3 / 4 - padding;
 };
 
-// `source` is a loadable URL (data: or blob:) for decoding. A native-format
-// File keeps its File instead of a base64 copy: the data URL is only
-// materialized when the decision runs (attachmentUrl), so attaching a
-// 30 MB file costs an object URL and a thumbnail, not a 40 MB string
-// through React state.
-async function prepareImage(name: string, mime: string, source: string, file?: File): Promise<Attachment> {
-  if (!native.includes(mime)) {
-    const { url, thumb } = await toPng(source, name);
-    const bytes = dataUrlBytes(url);
-    if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
-    return { name, url, bytes, thumb: thumb || url };
-  }
-  const thumb = await thumbnailFromUrl(source);
-  if (file) return { name, url: '', bytes: file.size, thumb: thumb || source, file };
-  const bytes = dataUrlBytes(source);
-  if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB.`);
-  return { name, url: source, bytes, thumb: thumb || source };
+// Conversion starting from a bitmap (decoded off the main thread by
+// createImageBitmap) instead of an <img> decode, which blocks ~550ms
+// on a 25 MP file in WebKitGTK.
+async function toPngFromBlob(blob: Blob, name: string) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    canvas.getContext('2d')!.drawImage(bitmap, 0, 0);
+    const thumb = await thumbnailBitmap(bitmap);
+    const png = await canvasBlob(canvas, 'image/png');
+    if (!png?.size) throw new Error(`${name} could not be converted to PNG.`);
+    return { url: await readAsDataUrl(png), thumb };
+  } finally { bitmap.close(); }
 }
 
-/** The full data URL for sending: materializes a deferred File on demand. */
+async function prepareFileImage(name: string, mime: string, file: File): Promise<Attachment> {
+  if (!native.includes(mime)) {
+    let converted: { url: string; thumb: string } | null = null;
+    if (mime !== 'image/svg+xml') {
+      try { converted = await toPngFromBlob(file, name); } catch { converted = null; }
+    }
+    if (!converted) {
+      const source = URL.createObjectURL(file);
+      try { converted = await toPng(source, name); } finally { URL.revokeObjectURL(source); }
+    }
+    const bytes = dataUrlBytes(converted.url);
+    if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
+    return { name, url: converted.url, bytes, thumb: converted.thumb || converted.url };
+  }
+  // No FileReader and no Image decode here (both block the main thread
+  // on a 25 MP file): the thumbnail comes from createImageBitmap, and
+  // the full data URL is only materialized when the decision runs.
+  const thumb = await thumbnailFromBlob(file);
+  return { name, url: '', bytes: file.size, thumb, file };
+}
+
+async function preparePickedImage(picked: PickedImage): Promise<Attachment> {
+  const { name, mime } = picked;
+  if (picked.path) {
+    // Native format: thumbnail made by the backend picker, full bytes
+    // deferred by path (encoded at send time by encode_image_file).
+    const thumb = picked.thumb ?? await thumbnailFromUrl(await invoke<string>('encode_image_file', { path: picked.path })).catch(() => '');
+    return { name, url: '', bytes: picked.bytes ?? 0, thumb, path: picked.path };
+  }
+  const source = `data:${mime};base64,${picked.data ?? ''}`;
+  if (native.includes(mime)) {
+    // Already converted to PNG by the backend picker.
+    const bytes = dataUrlBytes(source);
+    if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB.`);
+    return { name, url: source, bytes, thumb: picked.thumb || source };
+  }
+  const { url, thumb } = await toPng(source, name);
+  const bytes = dataUrlBytes(url);
+  if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
+  return { name, url, bytes, thumb: picked.thumb || thumb || url };
+}
+
+/** The full data URL for sending: materializes deferred bytes on demand. */
 export async function attachmentUrl(image: Attachment): Promise<string> {
-  return image.file ? readAsDataUrl(image.file) : image.url;
+  if (image.file) return readAsDataUrl(image.file);
+  if (image.path) return invoke<string>('encode_image_file', { path: image.path });
+  return image.url;
 }
 
 export async function readPickedImages(picked: PickedImage[]): Promise<Attachment[]> {
   const images: Attachment[] = [];
-  for (const { name, mime, data } of picked) {
-    images.push(await prepareImage(name, mime, `data:${mime};base64,${data}`));
+  for (const pickedImage of picked) {
+    images.push(await preparePickedImage(pickedImage));
+    await nextFrame();
   }
   return images;
 }
@@ -115,9 +201,8 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
   for (const file of files) {
     if (!file.type.startsWith('image/')) throw new Error(`${file.name || 'That file'} is not an image.`);
     if (file.size > MAX_BYTES) throw new Error(`${file.name} is larger than 60 MB.`);
-    const source = URL.createObjectURL(file);
-    try { images.push(await prepareImage(file.name || 'Pasted image', file.type, source, file)); }
-    finally { URL.revokeObjectURL(source); }
+    images.push(await prepareFileImage(file.name || 'Pasted image', file.type, file));
+    await nextFrame();
   }
   return images;
 }

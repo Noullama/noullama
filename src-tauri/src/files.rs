@@ -76,7 +76,74 @@ pub async fn pick_model_file(window: tauri::WebviewWindow) -> Result<Option<Stri
 pub struct PickedImage {
     name: String,
     mime: &'static str,
-    data: String,
+    /// Full base64 bytes, only for formats the frontend must convert
+    /// (non-native). Native formats defer via the path field instead, so
+    /// picking a 30 MB file never ships a 40 MB string through IPC to be
+    /// decoded on the webview's main thread; encode_image_file reads it
+    /// back when the decision runs.
+    data: Option<String>,
+    path: Option<String>,
+    bytes: u64,
+    /// Small JPEG made here, off the webview thread, when decodable.
+    thumb: Option<String>,
+}
+
+fn picker_thumbnail(data: &[u8]) -> Option<String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    // JPEG has no alpha: flatten onto white first.
+    let flattened = if decoded.color().has_alpha() {
+        let rgba = decoded.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut rgb = image::RgbImage::new(width, height);
+        for (x, y, pixel) in rgb.enumerate_pixels_mut() {
+            let source = rgba.get_pixel(x, y);
+            let alpha = source[3] as f32 / 255.0;
+            for channel in 0..3 {
+                pixel[channel] = (source[channel] as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+            }
+        }
+        image::DynamicImage::ImageRgb8(rgb)
+    } else {
+        decoded
+    };
+    let thumb = flattened.thumbnail(320, 320);
+    let mut out = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        STANDARD.encode(out.into_inner())
+    ))
+}
+
+fn convert_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Reads one picked image back as a data URL, at send time.
+#[tauri::command]
+pub async fn encode_image_file(path: String) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mime, data) = read_media_file(&path, false, MAX_IMAGE_BYTES)?;
+        Ok(format!("data:{mime};base64,{}", STANDARD.encode(&data)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -173,11 +240,39 @@ fn read_picked_images(paths: Vec<PathBuf>) -> Result<Vec<PickedImage>, String> {
             return Err("These images add up to more than 60 MB. Choose fewer images.".into());
         }
         total += bytes;
-        images.push(PickedImage {
-            name,
-            mime,
-            data: STANDARD.encode(data),
-        });
+        let thumb = picker_thumbnail(&data);
+        let native = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/bmp");
+        if native {
+            images.push(PickedImage {
+                name,
+                mime,
+                data: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                bytes,
+                thumb,
+            });
+        } else if let Some(png) = convert_to_png(&data) {
+            // Converted here, off the webview thread: the frontend would
+            // otherwise block its main thread decoding the full image.
+            let png_bytes = png.len() as u64;
+            images.push(PickedImage {
+                name,
+                mime: "image/png",
+                data: Some(STANDARD.encode(png)),
+                path: None,
+                bytes: png_bytes,
+                thumb,
+            });
+        } else {
+            images.push(PickedImage {
+                name,
+                mime,
+                data: Some(STANDARD.encode(&data)),
+                path: None,
+                bytes,
+                thumb,
+            });
+        }
     }
     Ok(images)
 }
@@ -344,11 +439,18 @@ mod tests {
         std::fs::write(&webp, b"webp").unwrap();
         let images = read_picked_images(vec![png.clone(), webp.clone()]).unwrap();
         assert_eq!(images.len(), 2);
+        // Native formats defer by path (no base64 through IPC at pick time);
+        // the bogus png bytes do not decode, so no thumbnail either.
         assert_eq!(
-            (&*images[0].name, images[0].mime, &*images[0].data),
-            ("Image with spaces.PNG", "image/png", "cG5n")
+            (&*images[0].name, images[0].mime, images[0].bytes),
+            ("Image with spaces.PNG", "image/png", 3)
         );
+        assert_eq!(images[0].data, None);
+        assert_eq!(images[0].path.as_deref(), Some(png.to_str().unwrap()));
+        assert_eq!(images[0].thumb, None);
         assert_eq!(images[1].mime, "image/webp");
+        assert!(images[1].data.is_some());
+        assert_eq!(images[1].path, None);
 
         OpenOptions::new()
             .write(true)
@@ -361,6 +463,16 @@ mod tests {
             Some("other.webp is larger than 60 MB.")
         );
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn picker_thumbnail_makes_a_small_jpeg() {
+        let image = image::DynamicImage::new_rgb8(8, 4);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let thumb = picker_thumbnail(&png.into_inner()).unwrap();
+        assert!(thumb.starts_with("data:image/jpeg;base64,"));
+        assert!(picker_thumbnail(b"not an image").is_none());
     }
 
     #[test]
