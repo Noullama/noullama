@@ -1,5 +1,5 @@
 import { Reveal } from './Reveal';
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { ImageSquareIcon as ImagePlus } from '@phosphor-icons/react/dist/icons/ImageSquare';
 import { ArrowsClockwiseIcon as RefreshCw } from '@phosphor-icons/react/dist/icons/ArrowsClockwise';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
@@ -32,29 +32,75 @@ const canvasBlob = (canvas: HTMLCanvasElement, type: string, quality?: number) =
 // Small JPEG for the thumbnail strip. Rendering the full-size original in
 // a 72px thumb makes the webview keep a full-resolution bitmap, which
 // lags badly on 25 MB+ photos.
-async function thumbnail(source: HTMLImageElement): Promise<string> {
-  const { naturalWidth: width, naturalHeight: height } = source;
+const thumbnailSize = (width: number, height: number) => {
+  const scale = Math.min(1, 320 / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+};
+
+async function drawThumbnail(source: CanvasImageSource, width: number, height: number): Promise<string> {
   if (!width || !height) return '';
   try {
-    const scale = Math.min(1, 320 / Math.max(width, height));
+    const size = thumbnailSize(width, height);
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(width * scale));
-    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.width = size.width; canvas.height = size.height;
     const context = canvas.getContext('2d')!;
     context.fillStyle = '#fff';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    context.fillRect(0, 0, size.width, size.height);
+    context.drawImage(source, 0, 0, size.width, size.height);
     const blob = await canvasBlob(canvas, 'image/jpeg', 0.85);
     return blob ? await readAsDataUrl(blob) : '';
   } catch { return ''; }
+}
+
+// Scaling via createImageBitmap happens in the image decoder, off the
+// main thread. Drawing the full-resolution bitmap into a small canvas
+// instead blocks the UI for hundreds of ms on large photos: the spinner
+// freezes, then the thumbnail pops in all at once.
+async function thumbnailBitmap(bitmap: ImageBitmap): Promise<string> {
+  const size = thumbnailSize(bitmap.width, bitmap.height);
+  try {
+    const small = await createImageBitmap(bitmap, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: 'high' });
+    try { return await drawThumbnail(small, bitmap.width, bitmap.height); } finally { small.close(); }
+  } catch { return drawThumbnail(bitmap, bitmap.width, bitmap.height); }
+}
+
+async function thumbnailFromImage(image: HTMLImageElement): Promise<string> {
+  if (!image.naturalWidth || !image.naturalHeight) return '';
+  try {
+    const bitmap = await createImageBitmap(image);
+    try { return await thumbnailBitmap(bitmap); } finally { bitmap.close(); }
+  } catch { return drawThumbnail(image, image.naturalWidth, image.naturalHeight); }
+}
+
+async function thumbnailFromBlob(blob: Blob): Promise<string> {
+  try {
+    const bitmap = await createImageBitmap(blob);
+    try { return await thumbnailBitmap(bitmap); } finally { bitmap.close(); }
+  } catch {
+    const url = URL.createObjectURL(blob);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      return thumbnailFromImage(image);
+    } catch { return ''; } finally { URL.revokeObjectURL(url); }
+  }
 }
 
 async function thumbnailFromUrl(url: string): Promise<string> {
   const image = new Image();
   image.src = url;
   try { await image.decode(); } catch { return ''; }
-  return thumbnail(image);
+  return thumbnailFromImage(image);
 }
+
+async function thumbnailFromDataUrl(url: string): Promise<string> {
+  try { return await thumbnailFromBlob(await (await fetch(url)).blob()); }
+  catch { return thumbnailFromUrl(url); }
+}
+
+// Let the spinner keep animating between files in a batch.
+const nextFrame = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 async function toPng(url: string, name: string) {
   const image = new Image();
@@ -65,7 +111,7 @@ async function toPng(url: string, name: string) {
   const canvas = document.createElement('canvas');
   canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
   canvas.getContext('2d')!.drawImage(image, 0, 0);
-  const thumb = await thumbnail(image);
+  const thumb = await thumbnailFromImage(image);
   // toBlob encodes without blocking the UI the way toDataURL does on a
   // full-size canvas (seconds of freeze on large photos).
   const blob = await canvasBlob(canvas, 'image/png');
@@ -90,7 +136,7 @@ async function prepareImage(name: string, mime: string, source: string, file?: F
     if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
     return { name, url, bytes, thumb: thumb || url };
   }
-  const thumb = await thumbnailFromUrl(source);
+  const thumb = file ? await thumbnailFromBlob(file) : await thumbnailFromDataUrl(source);
   if (file) return { name, url: '', bytes: file.size, thumb: thumb || source, file };
   const bytes = dataUrlBytes(source);
   if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB.`);
@@ -106,6 +152,7 @@ export async function readPickedImages(picked: PickedImage[]): Promise<Attachmen
   const images: Attachment[] = [];
   for (const { name, mime, data } of picked) {
     images.push(await prepareImage(name, mime, `data:${mime};base64,${data}`));
+    await nextFrame();
   }
   return images;
 }
@@ -118,9 +165,14 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
     const source = URL.createObjectURL(file);
     try { images.push(await prepareImage(file.name || 'Pasted image', file.type, source, file)); }
     finally { URL.revokeObjectURL(source); }
+    await nextFrame();
   }
   return images;
 }
+
+// Thumbs already painted once (by index+name), so returning to the tab
+// does not fade them in again.
+const paintedThumbs = new Set<string>();
 
 export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, loading }: {
   images: Attachment[];
@@ -131,9 +183,10 @@ export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, 
   loading?: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const [, setPaintedTick] = useState(0);
   return <div className="image-strip">
     {images.map((image, index) => <figure className="image-thumb" key={`${image.name}-${index}`} title={image.name}>
-      <img src={image.thumb} alt={image.name} decoding="async"/>
+      <img className={paintedThumbs.has(`${index}:${image.name}`) ? 'ready' : undefined} src={image.thumb} alt={image.name} decoding="async" onLoad={() => { paintedThumbs.add(`${index}:${image.name}`); setPaintedTick(tick => tick + 1); }}/>
       <button type="button" className="icon-button small image-remove" aria-label={`Remove ${image.name}`} onClick={() => onRemove(index)}><X size={12}/></button>
     </figure>)}
     {loading && <div className="image-thumb image-loading" role="status" aria-label="Loading images"><RefreshCw className="spin" size={20}/></div>}
