@@ -9,7 +9,7 @@ export type PickedImage = { name: string; mime: string; data: string };
 // llama.cpp decodes images with stb_image; anything else the webview can show
 // (WebP, AVIF, SVG) is redrawn as PNG before it is sent.
 const native = ['image/png', 'image/jpeg', 'image/gif', 'image/bmp'];
-const MAX_BYTES = 20 * 1024 * 1024;
+const MAX_BYTES = 60 * 1024 * 1024;
 // Everything attached travels as base64 through IPC in one request.
 export const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
 
@@ -37,7 +37,7 @@ async function prepareImage(name: string, mime: string, read: string): Promise<A
   const url = native.includes(mime) ? read : await toPng(read, name);
   const padding = url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0;
   const bytes = (url.length - url.indexOf(',') - 1) * 3 / 4 - padding;
-  if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 20 MB${url === read ? '' : ' after converting it to PNG'}.`);
+  if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB${url === read ? '' : ' after converting it to PNG'}.`);
   return { name, url, bytes };
 }
 
@@ -53,7 +53,7 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
   const images: Attachment[] = [];
   for (const file of files) {
     if (!file.type.startsWith('image/')) throw new Error(`${file.name || 'That file'} is not an image.`);
-    if (file.size > MAX_BYTES) throw new Error(`${file.name} is larger than 20 MB.`);
+    if (file.size > MAX_BYTES) throw new Error(`${file.name} is larger than 60 MB.`);
     images.push(await prepareImage(file.name || 'Pasted image', file.type, await readAsDataUrl(file)));
   }
   return images;

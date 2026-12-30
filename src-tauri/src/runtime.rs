@@ -1199,7 +1199,7 @@ static MEDIA_READ_PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> =
 
 /// Replaces local paths in `images`/`files` with base64 data URLs, read
 /// from this machine. Data URLs pass through unchanged. Together they share
-/// the picked images' caps: 20 MB per path file and 60 MB in all (inline
+/// the picked images' caps: 60 MB per path file and 60 MB in all (inline
 /// data URLs count by their decoded size). At most two requests read path
 /// files at a time, so concurrent calls cannot each buffer tens of MB.
 pub async fn resolve_media_paths(payload: &mut Value) -> Result<(), String> {

@@ -183,7 +183,7 @@ Downloads are the official Ubuntu-built archives. Some systems or models may nee
 2. Turn on **Multimodal projector** in Loading, then load or reload.
 3. In Playground, add images with **Add images**, drag and drop, or paste. The text state can be empty.
 
-Limits are 20 MB per image and 60 MB in total. PNG, JPEG, GIF and BMP are sent as they are; other formats are converted to PNG.
+Limits are 60 MB per image and 60 MB in total. PNG, JPEG, GIF and BMP are sent as they are; other formats are converted to PNG.
 
 **MTP** (multi-token prediction) can speed up models that draft several tokens per step. It uses either layers built into the model or a separate MTP head file in the model's folder.
 
@@ -254,7 +254,7 @@ curl http://127.0.0.1:11435/v1/systemone \
   }'
 ```
 
-- **Images:** add `"images": ["data:image/png;base64,..."]` for a model loaded with a projector — or just give a local file path, `"images": ["/home/you/receipt.png"]`, and Noullama reads and inlines the file itself. Both forms can be mixed in one list; a `~/...` path starts in your home folder, and a relative path is resolved from Noullama's working directory, so an absolute path is the least surprising. Path images are limited to 20 MB each, and path files and inline data URLs together to 60 MB per request.
+- **Images:** add `"images": ["data:image/png;base64,..."]` for a model loaded with a projector — or just give a local file path, `"images": ["/home/you/receipt.png"]`, and Noullama reads and inlines the file itself. Both forms can be mixed in one list; a `~/...` path starts in your home folder, and a relative path is resolved from Noullama's working directory, so an absolute path is the least surprising. Path images are limited to 60 MB each, and path files and inline data URLs together to 60 MB per request.
 - **Size limit:** a request can be at most 16 MiB.
 - **One at a time:** each model handles one request at a time, and further requests wait their turn.
 

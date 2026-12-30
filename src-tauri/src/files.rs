@@ -33,7 +33,7 @@ const AUDIO_TYPES: &[(&str, &str)] = &[
     ("m4a", "audio/mp4"),
     ("aac", "audio/aac"),
 ];
-const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 60 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
 
 #[tauri::command]
@@ -124,14 +124,14 @@ pub(crate) fn read_media_file(
         return Err(format!("{name} is not a regular file."));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
-        return Err(format!("{name} is larger than 20 MB."));
+        return Err(format!("{name} is larger than 60 MB."));
     }
     let mut data = Vec::new();
     file.take(limit.min(MAX_IMAGE_BYTES) + 1)
         .read_to_end(&mut data)
         .map_err(read_error)?;
     if data.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(format!("{name} is larger than 20 MB."));
+        return Err(format!("{name} is larger than 60 MB."));
     }
     Ok((mime, data))
 }
@@ -323,7 +323,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_picked_images(vec![webp]).err().as_deref(),
-            Some("other.webp is larger than 20 MB.")
+            Some("other.webp is larger than 60 MB.")
         );
         std::fs::remove_dir_all(folder).unwrap();
     }

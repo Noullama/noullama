@@ -34,7 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/command/{command}", post(web_command))
         .route("/", get(web_root))
         .route("/{*path}", get(web_asset))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(96 * 1024 * 1024))
         .fallback(|| async { StatusCode::NOT_FOUND });
     Router::new()
         .merge(api)
@@ -134,7 +134,7 @@ async fn web_command(
     Path(command): Path<String>,
     request: Request,
 ) -> Response {
-    let bytes = match axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024).await {
+    let bytes = match axum::body::to_bytes(request.into_body(), 96 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large.".into())
