@@ -6,8 +6,6 @@ export function visibleBanner(notice: Notice | null, apiError: string | null | u
   return null;
 }
 
-// A wait as Settings and the any-available 503 message state it: whole
-// seconds as seconds, anything else in milliseconds (wait_text in runtime.rs).
 // Backend error text often arrives with trailing newlines, control
 // characters or invisible Unicode from process output. Shown raw, a
 // trailing blank line renders as a phantom empty line that inflates
@@ -23,6 +21,8 @@ export function cleanNoticeText(text: string): string {
     .trim();
 }
 
+// A wait as Settings and the any-available 503 message state it: whole
+// seconds as seconds, anything else in milliseconds (wait_text in runtime.rs).
 export function waitText(ms: number): string {
   if (ms === 1000) return '1 second';
   return ms % 1000 === 0 ? `${ms / 1000} seconds` : `${ms} ms`;

@@ -16,22 +16,15 @@ function thumbnailSize(width: number, height: number) {
 
 async function thumbOf(bitmap: ImageBitmap): Promise<ArrayBuffer | null> {
   const size = thumbnailSize(bitmap.width, bitmap.height);
-  let small: ImageBitmap;
-  try {
-    small = await createImageBitmap(bitmap, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: 'high' });
-  } catch { small = bitmap; }
-  try {
-    const canvas = new OffscreenCanvas(small.width, small.height);
-    const context = canvas.getContext('2d');
-    if (!context) return null;
-    context.fillStyle = '#fff';
-    context.fillRect(0, 0, small.width, small.height);
-    context.drawImage(small, 0, 0);
-    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
-    return blob ? await blob.arrayBuffer() : null;
-  } finally {
-    if (small !== bitmap) small.close();
-  }
+  const canvas = new OffscreenCanvas(size.width, size.height);
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  context.imageSmoothingQuality = 'high';
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, size.width, size.height);
+  context.drawImage(bitmap, 0, 0, size.width, size.height);
+  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
+  return blob.arrayBuffer();
 }
 
 scope.onmessage = async event => {
@@ -40,7 +33,7 @@ scope.onmessage = async event => {
     const source = blob ?? await (await fetch(dataUrl!)).blob();
     const bitmap = await createImageBitmap(source);
     try {
-      const thumb = await thumbOf(bitmap);
+      const thumb = await thumbOf(bitmap).catch(() => null);
       if (kind === 'thumb') {
         scope.postMessage({ id, ok: true, thumb }, thumb ? [thumb] : []);
         return;
@@ -50,9 +43,7 @@ scope.onmessage = async event => {
       if (!context) throw new Error('no 2d context');
       context.drawImage(bitmap, 0, 0);
       const png = await canvas.convertToBlob({ type: 'image/png' });
-      const pngBuffer = png ? await png.arrayBuffer() : null;
-      const transfers = [pngBuffer, thumb].filter((buffer): buffer is ArrayBuffer => !!buffer);
-      scope.postMessage({ id, ok: !!pngBuffer, png: pngBuffer, thumb }, transfers);
+      scope.postMessage({ id, ok: true, png, thumb }, thumb ? [thumb] : []);
     } finally { bitmap.close(); }
   } catch (error) {
     scope.postMessage({ id, ok: false, error: String(error) });

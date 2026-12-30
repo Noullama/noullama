@@ -848,23 +848,22 @@ fn raster_avatar(source: &str, pixels: u32) -> Option<String> {
     ))
 }
 
-async fn avatar_data(state: &AppState, avatar: &str) -> Option<String> {
+fn avatar_url(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some("cdn-avatars.huggingface.co")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+        .then_some(url)
+}
+
+async fn avatar_data(state: &AppState, url: &reqwest::Url) -> Option<String> {
     use base64::Engine;
-    // Download the avatar rendition itself: it is HF's cropped square
-    // profile picture. The uploaded original is the full uncropped photo,
-    // which shows as a shrunken snapshot instead of the pfp.
-    let url = reqwest::Url::parse(avatar).ok()?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("cdn-avatars.huggingface.co")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
+    // Fetch HF's cropped rendition directly, without following redirects.
     let mut response = state
-        .client
+        .avatar_client
         .get(url.as_str())
-        .timeout(Duration::from_secs(6))
         .send()
         .await
         .ok()?;
@@ -922,18 +921,11 @@ async fn lookup_author_avatar(state: &AppState, author: &str) -> Result<Option<S
             continue;
         }
         let profile: Value = response.json().await.map_err(|e| e.to_string())?;
-        if let Some(url) = profile["avatarUrl"].as_str().filter(|url| {
-            reqwest::Url::parse(url).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && url.host_str() == Some("cdn-avatars.huggingface.co")
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-        }) {
+        if let Some(url) = profile["avatarUrl"].as_str().and_then(avatar_url) {
             return Ok(Some(
-                avatar_data(state, url)
+                avatar_data(state, &url)
                     .await
-                    .unwrap_or_else(|| url.to_owned()),
+                    .unwrap_or_else(|| url.to_string()),
             ));
         }
     }

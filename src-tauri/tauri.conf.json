@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{"title": "noullama", "width": 1360, "height": 900, "minWidth": 960, "minHeight": 700, "backgroundColor": "#1b1b1d", "dragDropEnabled": false}],
-    "security": {"csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn-avatars.huggingface.co https://cdn-uploads.huggingface.co; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420"}
+    "security": {"csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn-avatars.huggingface.co https://cdn-uploads.huggingface.co; connect-src data: ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420"}
   },
   "plugins": {
     "updater": {"pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY3NDNBQjg3QkY5MjQ2OUUKUldTZVJwSy9oNnREWjRlZjZOVXZkRHZ1ajMrbmwxR1ZlS21zcVlGZUxsa3dIcXIvRG1oOFBNdE8K"}

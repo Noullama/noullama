@@ -12,7 +12,7 @@ import { createRoot } from 'react-dom/client';
 import { backendConnected, invoke, isTauri, isWebUi, listen, openUrl, WEB_DISABLED_EVENT, WEB_RESTORED_EVENT } from './backend';
 import { Toggle } from './Toggle';
 import { ModelDetails, type MemoryUse } from './ModelDetails';
-import { ImageAttachments, LARGE_IMAGE_BYTES, MAX_TOTAL_BYTES, attachmentUrl, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
+import { ImageAttachments, LARGE_IMAGE_BYTES, MAX_TOTAL_BYTES, attachmentSource, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
 import { PulseIcon as Activity } from '@phosphor-icons/react/dist/icons/Pulse';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { DownloadSimpleIcon as ArrowDownToLine } from '@phosphor-icons/react/dist/icons/DownloadSimple';
@@ -287,6 +287,7 @@ function App() {
   const [showLogs, setShowLogs] = useState(false);
   const [query, setQuery] = useState('');
   const [searched, setSearched] = useState('');
+  const hubQueryVersion = useRef(0);
   const [toastDismissed, setToastDismissed] = useState<string[]>([]);
   const [toastCollapsed, setToastCollapsed] = useState(false);
   // The downloads card's height, so the page can keep its last controls clear of it.
@@ -647,6 +648,29 @@ function App() {
     edit('mtp', on);
     edit('mtp_path', on && !selectedMtp.built_in ? mtpHead : '');
   }
+  function clearHubSearch() {
+    hubQueryVersion.current += 1;
+    setQuery('');
+    setModels([]);
+    setSearched('');
+  }
+  function findHubModels(browse: boolean) {
+    const q = query.trim();
+    void action(browse ? 'hub-browse' : 'search', async () => {
+      const version = ++hubQueryVersion.current;
+      const fit = { contextSize: settings.context_size, gpuLayers: settings.gpu_layers };
+      try {
+        const found = browse
+          ? await invoke<Model[]>('browse_models', fit)
+          : await invoke<Model[]>('search_models', { query: q, ...fit });
+        if (version !== hubQueryVersion.current) return;
+        setModels(found);
+        setSearched(browse ? 'GGUF decision models' : q);
+      } catch (error) {
+        if (version === hubQueryVersion.current) throw error;
+      }
+    });
+  }
   function replaceImages(next: Attachment[]) {
     currentImages.current = next;
     setImages(next);
@@ -780,8 +804,9 @@ function App() {
     return true;
   }
   async function run() {
+    if (addingImages > 0) return;
     await action('decide', async () => {
-      const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: await Promise.all(images.map(attachmentUrl)) } : {}) };
+      const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: await Promise.all(images.map(attachmentSource)) } : {}) };
       const start = performance.now();
       const response = await invoke<Result>('decide', { payload, model: activeInstance?.id ?? null });
       setElapsed(performance.now() - start); setResult(response); setResultCopyOpen(false);
@@ -1335,7 +1360,7 @@ function App() {
             <PlaygroundSubscriber store={stateDraft}>{content => {
               const jsonError = validateDraft(content);
               return <>
-            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={setContent}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => setContent(e.target.value)}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onPick={tauriDesktop ? pickImages : undefined} onRemove={index => { replaceImages(currentImages.current.filter((_, i) => i !== index)); }} loading={addingImages > 0} disabled={isBusy('pick-images') || addingImages > 0}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); clearImages(); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
+            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={setContent}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => setContent(e.target.value)}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onPick={tauriDesktop ? pickImages : undefined} onRemove={index => { replaceImages(currentImages.current.filter((_, i) => i !== index)); }} loading={addingImages > 0} disabled={isBusy('pick-images') || addingImages > 0}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); clearImages(); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready || addingImages > 0)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
             <Reveal open={jsonError || !ready} swapKey={String(!!jsonError)}>{(jsonError || !ready) && <p className="run-hint">{jsonError ? <span className="invalid">{jsonError}</span> : 'Load a model to run a decision.'}</p>}</Reveal>
               </>;
             }}</PlaygroundSubscriber>
@@ -1358,7 +1383,7 @@ function App() {
           <section className="panel directory-panel" data-save-prompt><label>Model download directory<div className="file-input-row"><input aria-label="Model download directory" value={downloadDir} placeholder={snapshot ? `${snapshot.data_dir}/models` : 'Default app model directory'} onChange={e => setDownloadDir(e.target.value)}/>{downloadDirDirty && <button className="ghost" type="button" disabled={isBusy('directory')} onClick={() => setDownloadDir(snapshot?.settings.download_dir ?? '')}>Discard</button>}<button data-save-action className={downloadDirDirty ? "primary" : "secondary"} type="button" {...busyButton(isBusy('directory'), anyDownloadActive || !downloadDirDirty)} onClick={saveDownloadDirectory}>Save directory</button></div><small>New downloads use this directory. Existing files stay in place.</small></label></section>
         </>}
         {tab === 'hub' && <>
-          <form className="hub-search" onSubmit={e => { e.preventDefault(); const q = query.trim(); action('search', async () => { setModels(await invoke('search_models', { query: q, contextSize: settings.context_size, gpuLayers: settings.gpu_layers })); setSearched(q); }); }}><div className="search-input"><Search size={17}/><input aria-label="Search decision models" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search decision models, or enter organization/repository"/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setModels([]); setSearched(''); }}><X size={15}/></button>}</div><button className="secondary" {...busyButton(isBusy('search'))}>{showBusy('search') ? 'Searching…' : 'Search'}</button><button type="button" className="ghost" title="Browse GGUF decision models" {...busyButton(isBusy('hub-browse'))} onClick={() => action('hub-browse', async () => { setModels(await invoke('browse_models', { contextSize: settings.context_size, gpuLayers: settings.gpu_layers })); setSearched('GGUF decision models'); })}>{showBusy('hub-browse') ? 'Browsing…' : 'Browse'}</button></form>
+          <form className="hub-search" onSubmit={e => { e.preventDefault(); findHubModels(false); }}><div className="search-input"><Search size={17}/><input aria-label="Search decision models" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search decision models, or enter organization/repository"/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={clearHubSearch}><X size={15}/></button>}</div><button className="secondary" {...busyButton(isBusy('search'))}>{showBusy('search') ? 'Searching…' : 'Search'}</button><button type="button" className="ghost" title="Browse GGUF decision models" {...busyButton(isBusy('hub-browse'))} onClick={() => findHubModels(true)}>{showBusy('hub-browse') ? 'Browsing…' : 'Browse'}</button></form>
           <div className="hub-panes">
             <section className="hub-list" aria-label="Repositories">
               <Reveal open={repoLike}>{repoLike && <><div className="pane-label">Repository</div>{hubRow('open', query.trim(), <>Open repository</>, null)}</>}</Reveal>

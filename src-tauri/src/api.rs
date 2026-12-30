@@ -34,7 +34,6 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/command/{command}", post(web_command))
         .route("/", get(web_root))
         .route("/{*path}", get(web_asset))
-        .layer(DefaultBodyLimit::max(96 * 1024 * 1024))
         .fallback(|| async { StatusCode::NOT_FOUND });
     Router::new()
         .merge(api)
@@ -94,8 +93,8 @@ async fn web_auth(State(state): State<AppState>, request: Request, next: Next) -
 }
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: https://cdn-avatars.huggingface.co https://cdn-uploads.huggingface.co; \
-    connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    img-src 'self' data: blob: https://cdn-avatars.huggingface.co https://cdn-uploads.huggingface.co; \
+    connect-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 async fn web_root(State(state): State<AppState>) -> Response {
     web_asset_inner(state, String::new()).await
@@ -134,7 +133,8 @@ async fn web_command(
     Path(command): Path<String>,
     request: Request,
 ) -> Response {
-    let bytes = match axum::body::to_bytes(request.into_body(), 96 * 1024 * 1024).await {
+    let limit = if command == "decide" { 96 } else { 64 } * 1024 * 1024;
+    let bytes = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large.".into())

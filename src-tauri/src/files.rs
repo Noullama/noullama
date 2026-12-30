@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     fs::OpenOptions,
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -50,11 +50,45 @@ pub(crate) fn llama_payload(body: &serde_json::Value) -> Result<Vec<u8>, String>
 }
 
 fn llama_payload_within(body: &serde_json::Value, limit: u64) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err("Request is too large for llama-server (over its 100 MB payload limit). Remove images or shorten the state.".into());
+    let mut output = LimitedBytes::new(limit);
+    serde_json::to_writer(&mut output, body).map_err(|error| {
+        if output.exceeded {
+            "Request is too large for llama-server (over its 100 MB payload limit). Remove images or shorten the state.".into()
+        } else {
+            error.to_string()
+        }
+    })?;
+    Ok(output.data)
+}
+
+struct LimitedBytes {
+    data: Vec<u8>,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl LimitedBytes {
+    fn new(limit: u64) -> Self {
+        Self {
+            data: Vec::new(),
+            limit,
+            exceeded: false,
+        }
     }
-    Ok(bytes)
+}
+
+impl Write for LimitedBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.limit - self.data.len() as u64 {
+            self.exceeded = true;
+            return Err(io::Error::other("Output size limit exceeded"));
+        }
+        self.data.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -76,74 +110,42 @@ pub async fn pick_model_file(window: tauri::WebviewWindow) -> Result<Option<Stri
 pub struct PickedImage {
     name: String,
     mime: &'static str,
-    /// Full base64 bytes, only for formats the frontend must convert
-    /// (non-native). Native formats defer via the path field instead, so
-    /// picking a 30 MB file never ships a 40 MB string through IPC to be
-    /// decoded on the webview's main thread; encode_image_file reads it
-    /// back when the decision runs.
+    // Original or converted bytes, only when the image cannot be sent by path.
     data: Option<String>,
     path: Option<String>,
     bytes: u64,
-    /// Small JPEG made here, off the webview thread, when decodable.
     thumb: Option<String>,
 }
 
-fn picker_thumbnail(data: &[u8]) -> Option<String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+fn decode_picked_image(data: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    // JPEG has no alpha: flatten onto white first.
-    let flattened = if decoded.color().has_alpha() {
-        let rgba = decoded.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        let mut rgb = image::RgbImage::new(width, height);
-        for (x, y, pixel) in rgb.enumerate_pixels_mut() {
-            let source = rgba.get_pixel(x, y);
-            let alpha = source[3] as f32 / 255.0;
+    reader.decode().ok()
+}
+
+fn picker_thumbnail(decoded: &image::DynamicImage) -> Option<String> {
+    let thumb = decoded.thumbnail(320, 320);
+    // Composite only the small thumbnail, avoiding full-size RGB/RGBA copies.
+    let mut rgb = thumb.to_rgb8();
+    if thumb.color().has_alpha() {
+        for (pixel, source) in rgb.pixels_mut().zip(thumb.to_rgba8().pixels()) {
+            let alpha = u32::from(source[3]);
             for channel in 0..3 {
-                pixel[channel] = (source[channel] as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+                pixel[channel] =
+                    ((u32::from(source[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
             }
         }
-        image::DynamicImage::ImageRgb8(rgb)
-    } else {
-        decoded
-    };
-    let thumb = flattened.thumbnail(320, 320);
-    let mut out = std::io::Cursor::new(Vec::new());
-    thumb.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+    }
+    let mut out = io::Cursor::new(Vec::new());
+    rgb.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(format!(
         "data:image/jpeg;base64,{}",
         STANDARD.encode(out.into_inner())
     ))
-}
-
-fn convert_to_png(data: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(512 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
-}
-
-/// Reads one picked image back as a data URL, at send time.
-#[tauri::command]
-pub async fn encode_image_file(path: String) -> Result<String, String> {
-    let path = PathBuf::from(path);
-    tauri::async_runtime::spawn_blocking(move || {
-        let (mime, data) = read_media_file(&path, false, MAX_IMAGE_BYTES)?;
-        Ok(format!("data:{mime};base64,{}", STANDARD.encode(&data)))
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -180,10 +182,17 @@ pub(crate) fn read_media_file(
     };
     // Path::extension() is None for a dotfile like ".png"; take the last
     // dot-relative suffix from the file name instead.
-    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or_default();
     let mime = IMAGE_TYPES
         .iter()
-        .chain(if allow_audio { AUDIO_TYPES.iter() } else { [].iter() })
+        .chain(if allow_audio {
+            AUDIO_TYPES.iter()
+        } else {
+            [].iter()
+        })
         .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
         .map(|(_, mime)| *mime)
         .ok_or_else(|| {
@@ -225,7 +234,9 @@ pub(crate) fn read_media_file(
 }
 
 fn read_picked_images(paths: Vec<PathBuf>) -> Result<Vec<PickedImage>, String> {
-    let mut total = 0;
+    const TOTAL_ERROR: &str = "These images add up to more than 60 MB. Choose fewer images.";
+    let mut source_total = 0;
+    let mut attachment_total = 0;
     let mut images = Vec::new();
     for path in paths {
         let name = path
@@ -233,46 +244,57 @@ fn read_picked_images(paths: Vec<PathBuf>) -> Result<Vec<PickedImage>, String> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let remaining = MAX_TOTAL_BYTES - total;
-        let (mime, data) = read_media_file(&path, false, remaining)?;
+        let remaining = MAX_TOTAL_BYTES - source_total;
+        let (mut mime, mut data) = read_media_file(&path, false, remaining)?;
         let bytes = data.len() as u64;
         if bytes > remaining {
-            return Err("These images add up to more than 60 MB. Choose fewer images.".into());
+            return Err(TOTAL_ERROR.into());
         }
-        total += bytes;
-        let thumb = picker_thumbnail(&data);
+        source_total += bytes;
         let native = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/bmp");
-        if native {
-            images.push(PickedImage {
-                name,
-                mime,
-                data: None,
-                path: Some(path.to_string_lossy().into_owned()),
-                bytes,
-                thumb,
-            });
-        } else if let Some(png) = convert_to_png(&data) {
-            // Converted here, off the webview thread: the frontend would
-            // otherwise block its main thread decoding the full image.
-            let png_bytes = png.len() as u64;
-            images.push(PickedImage {
-                name,
-                mime: "image/png",
-                data: Some(STANDARD.encode(png)),
-                path: None,
-                bytes: png_bytes,
-                thumb,
-            });
-        } else {
-            images.push(PickedImage {
-                name,
-                mime,
-                data: Some(STANDARD.encode(&data)),
-                path: None,
-                bytes,
-                thumb,
-            });
+        let attachment_remaining = MAX_TOTAL_BYTES - attachment_total;
+        if native && bytes > attachment_remaining {
+            return Err(TOTAL_ERROR.into());
         }
+        let decoded = decode_picked_image(&data);
+        if !native {
+            if let Some(decoded) = &decoded {
+                let mut png = LimitedBytes::new(attachment_remaining);
+                let encoded =
+                    decoded.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png));
+                if png.exceeded {
+                    return Err(if images.is_empty() {
+                        format!("{name} is larger than 60 MB after converting it to PNG.")
+                    } else {
+                        TOTAL_ERROR.into()
+                    });
+                }
+                if encoded.is_ok() {
+                    mime = "image/png";
+                    data = png.data;
+                }
+            }
+        }
+        let bytes = data.len() as u64;
+        if bytes > attachment_remaining {
+            return Err(TOTAL_ERROR.into());
+        }
+        let thumb = decoded.as_ref().and_then(picker_thumbnail);
+        // Keep the original bytes if the path cannot round-trip through JSON
+        // or would be rejected by the decision endpoint's path validator.
+        let path = path
+            .to_str()
+            .filter(|path| native && crate::runtime::is_file_path(path))
+            .map(str::to_owned);
+        attachment_total += bytes;
+        images.push(PickedImage {
+            name,
+            mime,
+            data: path.is_none().then(|| STANDARD.encode(data)),
+            path,
+            bytes,
+            thumb,
+        });
     }
     Ok(images)
 }
@@ -407,10 +429,17 @@ mod tests {
     #[test]
     fn extension_filters_include_mixed_case_paths() {
         let pattern = std::ffi::CString::new(extension_glob("gguf")).unwrap();
-        for (name, expected) in [("model.gguf", true), ("model.GgUf", true), ("model.gguf.part", false)] {
+        for (name, expected) in [
+            ("model.gguf", true),
+            ("model.GgUf", true),
+            ("model.gguf.part", false),
+        ] {
             let name = std::ffi::CString::new(name).unwrap();
             // Both C strings stay valid for the duration of the call.
-            assert_eq!(unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) } == 0, expected);
+            assert_eq!(
+                unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) } == 0,
+                expected
+            );
         }
     }
 
@@ -421,8 +450,13 @@ mod tests {
         let encoded = |bytes: u64| 4 * ((bytes + 2) / 3);
         assert!(encoded(MAX_IMAGE_BYTES) <= LLAMA_SERVER_MAX_PAYLOAD_BYTES);
         assert!(encoded(MAX_TOTAL_BYTES) <= LLAMA_SERVER_MAX_PAYLOAD_BYTES);
-        let small = serde_json::json!({"state": "x"});
-        assert!(llama_payload_within(&small, 1024).is_ok());
+        let small = serde_json::json!({"state": "x\né"});
+        let encoded = serde_json::to_vec(&small).unwrap();
+        assert_eq!(
+            llama_payload_within(&small, encoded.len() as u64).unwrap(),
+            encoded
+        );
+        assert!(llama_payload_within(&small, encoded.len() as u64 - 1).is_err());
         let big = serde_json::json!({"images": ["x".repeat(2048)]});
         let error = llama_payload_within(&big, 1024).unwrap_err();
         assert!(error.contains("too large for llama-server"), "{error}");
@@ -465,14 +499,31 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_picker_path_that_cannot_round_trip_is_inlined() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let folder = std::env::temp_dir().join(format!("noullama-picker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(std::ffi::OsStr::from_bytes(b"image-\xff.png"));
+        std::fs::write(&path, b"png").unwrap();
+        let images = read_picked_images(vec![path]).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+
+        assert_eq!(images[0].path, None);
+        assert_eq!(images[0].data.as_deref(), Some("cG5n"));
+    }
+
     #[test]
     fn picker_thumbnail_makes_a_small_jpeg() {
         let image = image::DynamicImage::new_rgb8(8, 4);
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let thumb = picker_thumbnail(&png.into_inner()).unwrap();
+        let decoded = decode_picked_image(&png.into_inner()).unwrap();
+        let thumb = picker_thumbnail(&decoded).unwrap();
         assert!(thumb.starts_with("data:image/jpeg;base64,"));
-        assert!(picker_thumbnail(b"not an image").is_none());
+        assert!(decode_picked_image(b"not an image").is_none());
     }
 
     #[test]

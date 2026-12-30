@@ -167,6 +167,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub api_port: u16,
     pub client: reqwest::Client,
+    pub avatar_client: reqwest::Client,
     /// Stamps each request an instance starts, so `any-available` can pick
     /// the instance idle the longest.
     pub request_seq: Arc<AtomicU64>,
@@ -745,6 +746,10 @@ impl AppState {
             instance_freed: Default::default(),
             devices: Default::default(),
             avatars: Default::default(),
+            avatar_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(6))
+                .build()?,
             local_client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(120))
@@ -1143,7 +1148,7 @@ fn data_url_bytes(value: &str) -> u64 {
 
 /// A local path, as opposed to a data URL or a web address. Relative paths
 /// resolve against this app's working directory when they are read.
-fn is_file_path(value: &str) -> bool {
+pub(crate) fn is_file_path(value: &str) -> bool {
     if value.is_empty() || value.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         return false;
     }
@@ -1227,12 +1232,13 @@ pub async fn resolve_media_paths(payload: &mut Value) -> Result<(), String> {
         return Ok(());
     }
     let permits = MEDIA_READ_PERMITS.get_or_init(|| tokio::sync::Semaphore::new(2));
-    let _permit = permits
+    let permit = permits
         .acquire()
         .await
         .map_err(|_| "Reading image files is no longer available.".to_string())?;
     let targets: Vec<(String, usize)> = jobs.iter().map(|(key, index, _, _)| (key.clone(), *index)).collect();
     let resolved = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut total = inline_total;
         let mut urls = Vec::with_capacity(jobs.len());
         for (_, _, raw, allow_audio) in &jobs {
