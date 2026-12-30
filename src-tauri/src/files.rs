@@ -36,6 +36,27 @@ const AUDIO_TYPES: &[(&str, &str)] = &[
 const MAX_IMAGE_BYTES: u64 = 60 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
 
+/// llama-server sets no payload limit, so cpp-httplib's default
+/// (`CPPHTTPLIB_PAYLOAD_MAX_LENGTH`, 100 MiB at llama.cpp b13810) caps every
+/// request body it receives, base64 media included. The media caps above are
+/// decoded sizes; their base64 form must stay under this limit.
+pub(crate) const LLAMA_SERVER_MAX_PAYLOAD_BYTES: u64 = 100 * 1024 * 1024;
+const _: () = assert!(4 * ((MAX_TOTAL_BYTES + 2) / 3) <= LLAMA_SERVER_MAX_PAYLOAD_BYTES);
+
+/// Serializes a request for llama-server, refusing one over its payload
+/// limit with a Noullama error instead of letting the runtime reject it.
+pub(crate) fn llama_payload(body: &serde_json::Value) -> Result<Vec<u8>, String> {
+    llama_payload_within(body, LLAMA_SERVER_MAX_PAYLOAD_BYTES)
+}
+
+fn llama_payload_within(body: &serde_json::Value, limit: u64) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("Request is too large for llama-server (over its 100 MB payload limit). Remove images or shorten the state.".into());
+    }
+    Ok(bytes)
+}
+
 #[tauri::command]
 pub async fn pick_model_file(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
     Ok(pick_files(
@@ -296,6 +317,20 @@ mod tests {
             // Both C strings stay valid for the duration of the call.
             assert_eq!(unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) } == 0, expected);
         }
+    }
+
+    #[test]
+    fn media_caps_fit_llama_server_payload_limit() {
+        // Decoded caps travel as base64 (+1/3) inside the JSON body, which
+        // llama-server caps at LLAMA_SERVER_MAX_PAYLOAD_BYTES.
+        let encoded = |bytes: u64| 4 * ((bytes + 2) / 3);
+        assert!(encoded(MAX_IMAGE_BYTES) <= LLAMA_SERVER_MAX_PAYLOAD_BYTES);
+        assert!(encoded(MAX_TOTAL_BYTES) <= LLAMA_SERVER_MAX_PAYLOAD_BYTES);
+        let small = serde_json::json!({"state": "x"});
+        assert!(llama_payload_within(&small, 1024).is_ok());
+        let big = serde_json::json!({"images": ["x".repeat(2048)]});
+        let error = llama_payload_within(&big, 1024).unwrap_err();
+        assert!(error.contains("too large for llama-server"), "{error}");
     }
 
     #[test]

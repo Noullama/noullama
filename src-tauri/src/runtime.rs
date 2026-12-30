@@ -1070,11 +1070,13 @@ impl AppState {
         // takes; data URLs already inline pass through unchanged.
         resolve_media_paths(&mut payload).await.map_err(Other)?;
         payload["model"] = json!(session.alias);
+        let bytes = crate::files::llama_payload(&payload).map_err(Other)?;
         let response = self
             .local_client
             .post(format!("http://127.0.0.1:{}/v1/systemone", session.port))
             .bearer_auth(&session.key)
-            .json(&payload)
+            .header("content-type", "application/json")
+            .body(bytes)
             .send()
             .await
             .map_err(|e| Other(format!("Runtime connection failed: {e}")))?;

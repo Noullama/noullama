@@ -380,11 +380,13 @@ pub struct Server<'a> {
 
 impl Server<'_> {
     async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        let bytes = crate::files::llama_payload(&body)?;
         let response = self
             .client
             .post(format!("http://127.0.0.1:{}{path}", self.port))
             .bearer_auth(self.key)
-            .json(&body)
+            .header("content-type", "application/json")
+            .body(bytes)
             .send()
             .await
             .map_err(|e| format!("Runtime connection failed: {e}"))?;
