@@ -26,7 +26,7 @@ test('duplicating an Easy question preserves its JSON and leaves the original in
 });
 test('author logos use the original upload with the existing avatar as fallback', () => {
   const avatar = 'https://cdn-avatars.huggingface.co/v1/production/uploads/owner/logo.png';
-  assert.deepEqual(authorImageSources(avatar), { primary: 'https://cdn-uploads.huggingface.co/production/uploads/owner/logo.png', fallback: avatar });
+  assert.deepEqual(authorImageSources(avatar), { primary: avatar, fallback: avatar });
   const other = 'https://example.com/logo.png';
   assert.deepEqual(authorImageSources(other), { primary: other, fallback: other });
 });

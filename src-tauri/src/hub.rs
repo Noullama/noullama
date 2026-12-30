@@ -848,18 +848,22 @@ fn raster_avatar(source: &str, pixels: u32) -> Option<String> {
     ))
 }
 
-async fn original_avatar_data(state: &AppState, avatar: &str) -> Option<String> {
+async fn avatar_data(state: &AppState, avatar: &str) -> Option<String> {
     use base64::Engine;
+    // Download the avatar rendition itself: it is HF's cropped square
+    // profile picture. The uploaded original is the full uncropped photo,
+    // which shows as a shrunken snapshot instead of the pfp.
     let url = reqwest::Url::parse(avatar).ok()?;
-    if url.scheme() != "https" || url.host_str() != Some("cdn-avatars.huggingface.co") {
+    if url.scheme() != "https"
+        || url.host_str() != Some("cdn-avatars.huggingface.co")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return None;
     }
-    let path = url.path().strip_prefix("/v1/production/uploads/")?;
     let mut response = state
         .client
-        .get(format!(
-            "https://cdn-uploads.huggingface.co/production/uploads/{path}"
-        ))
+        .get(url.as_str())
         .timeout(Duration::from_secs(6))
         .send()
         .await
@@ -927,7 +931,7 @@ async fn lookup_author_avatar(state: &AppState, author: &str) -> Result<Option<S
             })
         }) {
             return Ok(Some(
-                original_avatar_data(state, url)
+                avatar_data(state, url)
                     .await
                     .unwrap_or_else(|| url.to_owned()),
             ));
