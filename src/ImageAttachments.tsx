@@ -1,5 +1,5 @@
 import { Reveal } from './Reveal';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ImageSquareIcon as ImagePlus } from '@phosphor-icons/react/dist/icons/ImageSquare';
 import { ArrowsClockwiseIcon as RefreshCw } from '@phosphor-icons/react/dist/icons/ArrowsClockwise';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
@@ -8,7 +8,7 @@ import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 // set (a deferred File, materialized by attachmentUrl at send time).
 // `thumb` is a small JPEG for the strip, so the full-resolution original
 // is never rendered at thumbnail size.
-export type Attachment = { name: string; url: string; bytes: number; thumb: string; file?: File };
+export type Attachment = { name: string; url: string; bytes: number; thumb: string; thumbPending?: boolean; file?: File };
 export type PickedImage = { name: string; mime: string; data: string };
 
 // llama.cpp decodes images with stb_image; anything else the webview can show
@@ -102,6 +102,12 @@ async function thumbnailFromDataUrl(url: string): Promise<string> {
 // Let the spinner keep animating between files in a batch.
 const nextFrame = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
+// The background thumbnail for an attachment whose placeholder is still
+// the full-size source.
+async function makeThumbnail(image: Attachment): Promise<string> {
+  return image.file ? thumbnailFromBlob(image.file) : thumbnailFromDataUrl(image.thumb);
+}
+
 async function toPng(url: string, name: string) {
   const image = new Image();
   image.src = url;
@@ -111,12 +117,11 @@ async function toPng(url: string, name: string) {
   const canvas = document.createElement('canvas');
   canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
   canvas.getContext('2d')!.drawImage(image, 0, 0);
-  const thumb = await thumbnailFromImage(image);
   // toBlob encodes without blocking the UI the way toDataURL does on a
   // full-size canvas (seconds of freeze on large photos).
   const blob = await canvasBlob(canvas, 'image/png');
   if (!blob?.size) throw new Error(`${name} could not be converted to PNG.`);
-  return { url: await readAsDataUrl(blob), thumb };
+  return { url: await readAsDataUrl(blob) };
 }
 
 const dataUrlBytes = (url: string) => {
@@ -130,17 +135,20 @@ const dataUrlBytes = (url: string) => {
 // 30 MB file costs an object URL and a thumbnail, not a 40 MB string
 // through React state.
 async function prepareImage(name: string, mime: string, source: string, file?: File): Promise<Attachment> {
+  // The thumbnail starts as the source itself (object/data URL): the
+  // browser renders it scaled with CSS while the small JPEG is generated
+  // in the background (see ImageAttachments), so attaching never waits
+  // on decoding the full image on the main thread.
   if (!native.includes(mime)) {
-    const { url, thumb } = await toPng(source, name);
+    const { url } = await toPng(source, name);
     const bytes = dataUrlBytes(url);
     if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
-    return { name, url, bytes, thumb: thumb || url };
+    return { name, url, bytes, thumb: source, thumbPending: true };
   }
-  const thumb = file ? await thumbnailFromBlob(file) : await thumbnailFromDataUrl(source);
-  if (file) return { name, url: '', bytes: file.size, thumb: thumb || source, file };
+  if (file) return { name, url: '', bytes: file.size, thumb: source, thumbPending: true, file };
   const bytes = dataUrlBytes(source);
   if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB.`);
-  return { name, url: source, bytes, thumb: thumb || source };
+  return { name, url: source, bytes, thumb: source, thumbPending: true };
 }
 
 /** The full data URL for sending: materializes a deferred File on demand. */
@@ -163,8 +171,13 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
     if (!file.type.startsWith('image/')) throw new Error(`${file.name || 'That file'} is not an image.`);
     if (file.size > MAX_BYTES) throw new Error(`${file.name} is larger than 60 MB.`);
     const source = URL.createObjectURL(file);
-    try { images.push(await prepareImage(file.name || 'Pasted image', file.type, source, file)); }
-    finally { URL.revokeObjectURL(source); }
+    try {
+      const attachment = await prepareImage(file.name || 'Pasted image', file.type, source, file);
+      images.push(attachment);
+      // A placeholder thumb keeps the object URL alive until the small
+      // thumbnail replaces it (revoked in setImageThumb/removeImage).
+      if (attachment.thumb !== source) URL.revokeObjectURL(source);
+    } catch (error) { URL.revokeObjectURL(source); throw error; }
     await nextFrame();
   }
   return images;
@@ -174,16 +187,40 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
 // does not fade them in again.
 const paintedThumbs = new Set<string>();
 
-export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, loading }: {
+export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, loading, onThumbReady }: {
   images: Attachment[];
   onFiles: (files: File[]) => void;
   onPick?: () => void;
   onRemove: (index: number) => void;
   disabled?: boolean;
   loading?: boolean;
+  onThumbReady?: (image: Attachment, thumb: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [, setPaintedTick] = useState(0);
+  const thumbReady = useRef(onThumbReady);
+  thumbReady.current = onThumbReady;
+  // Generate real thumbnails in the background, after the placeholder
+  // swap has painted. Generating them during attach blocks the main
+  // thread on the full-size decode/scale: the spinner freezes, then
+  // the thumbnail pops in at once.
+  useEffect(() => {
+    const pending = images.filter(image => image.thumbPending);
+    if (!pending.length) return;
+    let cancelled = false;
+    const run = async () => {
+      for (const image of pending) {
+        await nextFrame();
+        if (cancelled) return;
+        const thumb = await makeThumbnail(image);
+        if (cancelled) return;
+        thumbReady.current?.(image, thumb || image.thumb);
+        await nextFrame();
+      }
+    };
+    const timer = setTimeout(() => void run(), 50);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [images]);
   return <div className="image-strip">
     {images.map((image, index) => <figure className="image-thumb" key={`${image.name}-${index}`} title={image.name}>
       <img className={paintedThumbs.has(`${index}:${image.name}`) ? 'ready' : undefined} src={image.thumb} alt={image.name} decoding="async" onLoad={() => { paintedThumbs.add(`${index}:${image.name}`); setPaintedTick(tick => tick + 1); }}/>
