@@ -122,9 +122,66 @@ const dataUrlBytes = (url: string) => {
   return (url.length - url.indexOf(',') - 1) * 3 / 4 - padding;
 };
 
-// Conversion starting from a bitmap (decoded off the main thread by
-// createImageBitmap) instead of an <img> decode, which blocks ~550ms
-// on a 25 MP file in WebKitGTK.
+// Decode/scale/convert work goes to a worker: measured in WebKitGTK,
+// createImageBitmap on the main thread still starves rendering for
+// ~550ms on a 25 MP file (spinner freezes), while the same work in a
+// worker keeps frame gaps at ~7ms.
+type WorkerResult = { id: number; ok: boolean; error?: string; thumb?: ArrayBuffer | null; png?: ArrayBuffer | null };
+let thumbWorkerInstance: Worker | null = null;
+let workerSeq = 0;
+const workerPending = new Map<number, { resolve: (result: WorkerResult) => void; reject: (error: Error) => void }>();
+
+function thumbWorker(): Worker {
+  if (thumbWorkerInstance) return thumbWorkerInstance;
+  const worker = new Worker(new URL('./thumb-worker.ts', import.meta.url), { type: 'module' });
+  worker.onmessage = event => {
+    const result = event.data as WorkerResult;
+    const pending = workerPending.get(result.id);
+    if (!pending) return;
+    workerPending.delete(result.id);
+    if (result.ok) pending.resolve(result);
+    else pending.reject(new Error(result.error ?? 'Thumbnail worker failed.'));
+  };
+  worker.onerror = () => {
+    thumbWorkerInstance = null;
+    for (const pending of workerPending.values()) pending.reject(new Error('Thumbnail worker failed.'));
+    workerPending.clear();
+  };
+  thumbWorkerInstance = worker;
+  return worker;
+}
+
+function runThumbWorker(kind: 'thumb' | 'convert', payload: { blob?: Blob; dataUrl?: string }): Promise<WorkerResult> {
+  const id = ++workerSeq;
+  return new Promise((resolve, reject) => {
+    workerPending.set(id, { resolve, reject });
+    try { thumbWorker().postMessage({ id, kind, ...payload }); }
+    catch (error) { workerPending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
+  });
+}
+
+async function thumbnailViaWorker(blob: Blob): Promise<string> {
+  const result = await runThumbWorker('thumb', { blob });
+  return result.thumb ? readAsDataUrl(new Blob([result.thumb], { type: 'image/jpeg' })) : '';
+}
+
+async function thumbnailViaWorkerDataUrl(url: string): Promise<string> {
+  const result = await runThumbWorker('thumb', { dataUrl: url });
+  return result.thumb ? readAsDataUrl(new Blob([result.thumb], { type: 'image/jpeg' })) : '';
+}
+
+async function convertViaWorker(payload: { blob?: Blob; dataUrl?: string }, name: string): Promise<{ url: string; thumb: string }> {
+  const result = await runThumbWorker('convert', payload);
+  if (!result.png) throw new Error(`${name} could not be converted to PNG.`);
+  return {
+    url: await readAsDataUrl(new Blob([result.png], { type: 'image/png' })),
+    thumb: result.thumb ? await readAsDataUrl(new Blob([result.thumb], { type: 'image/jpeg' })) : '',
+  };
+}
+
+// Conversion starting from a bitmap (decoded by createImageBitmap)
+// instead of an <img> decode, which blocks ~550ms on a 25 MP file in
+// WebKitGTK. Fallback when the worker is unavailable.
 async function toPngFromBlob(blob: Blob, name: string) {
   const bitmap = await createImageBitmap(blob);
   try {
@@ -142,7 +199,8 @@ async function prepareFileImage(name: string, mime: string, file: File): Promise
   if (!native.includes(mime)) {
     let converted: { url: string; thumb: string } | null = null;
     if (mime !== 'image/svg+xml') {
-      try { converted = await toPngFromBlob(file, name); } catch { converted = null; }
+      try { converted = await convertViaWorker({ blob: file }, name); } catch { converted = null; }
+      if (!converted) { try { converted = await toPngFromBlob(file, name); } catch { converted = null; } }
     }
     if (!converted) {
       const source = URL.createObjectURL(file);
@@ -152,10 +210,10 @@ async function prepareFileImage(name: string, mime: string, file: File): Promise
     if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
     return { name, url: converted.url, bytes, thumb: converted.thumb || converted.url };
   }
-  // No FileReader and no Image decode here (both block the main thread
-  // on a 25 MP file): the thumbnail comes from createImageBitmap, and
-  // the full data URL is only materialized when the decision runs.
-  const thumb = await thumbnailFromBlob(file);
+  // No FileReader and no main-thread decode here (both block rendering
+  // on a 25 MP file): the thumbnail is made in a worker, and the full
+  // data URL is only materialized when the decision runs.
+  const thumb = await thumbnailViaWorker(file).catch(() => thumbnailFromBlob(file));
   return { name, url: '', bytes: file.size, thumb, file };
 }
 
@@ -164,7 +222,11 @@ async function preparePickedImage(picked: PickedImage): Promise<Attachment> {
   if (picked.path) {
     // Native format: thumbnail made by the backend picker, full bytes
     // deferred by path (encoded at send time by encode_image_file).
-    const thumb = picked.thumb ?? await thumbnailFromUrl(await invoke<string>('encode_image_file', { path: picked.path })).catch(() => '');
+    let thumb = picked.thumb ?? '';
+    if (!thumb) {
+      const encoded = await invoke<string>('encode_image_file', { path: picked.path }).catch(() => '');
+      thumb = encoded ? await thumbnailViaWorkerDataUrl(encoded).catch(() => thumbnailFromUrl(encoded)) : '';
+    }
     return { name, url: '', bytes: picked.bytes ?? 0, thumb, path: picked.path };
   }
   const source = `data:${mime};base64,${picked.data ?? ''}`;
@@ -174,7 +236,10 @@ async function preparePickedImage(picked: PickedImage): Promise<Attachment> {
     if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB.`);
     return { name, url: source, bytes, thumb: picked.thumb || source };
   }
-  const { url, thumb } = await toPng(source, name);
+  let converted: { url: string; thumb: string };
+  try { converted = await convertViaWorker({ dataUrl: source }, name); }
+  catch { converted = await toPng(source, name); }
+  const { url, thumb } = converted;
   const bytes = dataUrlBytes(url);
   if (bytes > MAX_BYTES) throw new Error(`${name} is larger than 60 MB after converting it to PNG.`);
   return { name, url, bytes, thumb: picked.thumb || thumb || url };
