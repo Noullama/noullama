@@ -9,7 +9,7 @@
 
 ---
 
-Decision models answer structured questions about content. 
+Decision models answer structured questions about content, they don't chat.
 
 For example, they can decide which team should handle a request or whether it asks for a refund.
 
@@ -18,7 +18,7 @@ Noullama brings these models to your machine.
 Download models from Hugging Face and llama.cpp builds from GitHub, then try your questions in the Playground or connect your own code through the local API and Python client.
 An optional browser interface is also available.
 
-Run multiple models on your CPU, GPU, or across a bunch of GPU's.
+Run multiple models on your CPU, GPU, or across a bunch of GPUs.
 
 **Beta · Linux x86-64 only**
 
