@@ -9,5 +9,5 @@ src-tauri/target
 /src-tauri/gen/schemas/
 .claude/scriptlets-run/
 .claude*
-/architecture/
+/architecture*
 *__pycache__*
