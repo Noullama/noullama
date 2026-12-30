@@ -7,15 +7,20 @@
 <p align="center"><a href="https://noullama.dev">noullama.dev</a></p>
 <p align="center">A local workbench and API for decision models using llama.cpp</p>
 
-Decision models answer typed questions about a piece of content, such as "which team should handle this?" or "is this a refund request?", instead of chatting. Noullama runs them on your machine:
+---
 
-- downloads models from Hugging Face and llama.cpp builds from GitHub
-- loads one or more models, on a GPU, split across GPUs, or on the CPU
-- lets you try questions in a **Playground**
-- serves them to your own code through a **local API** and a **Python client**, and can serve the same interface to your web browser if you turn it on
-- protects your machine from loads that won't fit in memory
+Decision models answer structured questions about content. 
 
-Linux x86-64 only, in early beta.
+For example, they can decide which team should handle a request or whether it asks for a refund.
+
+Noullama brings these models to your machine.
+
+Download models from Hugging Face and llama.cpp builds from GitHub, then try your questions in the Playground or connect your own code through the local API and Python client.
+An optional browser interface is also available.
+
+Run multiple models on your CPU, GPU, or across a bunch of GPU's.
+
+**Beta · Linux x86-64 only**
 
 ## Contents
 
