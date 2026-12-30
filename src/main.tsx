@@ -83,8 +83,8 @@ import '@fontsource-variable/manrope';
 import '@fontsource-variable/geist-mono';
 import './styles.css';
 
-// 96 px stays sharp at 28 CSS px up to 3x scaling; the 960 px original
-// decoded to 3.7 MB of bitmap for the sidebar.
+// 96 px stays sharp at the 38 CSS px brand mark up to ~2.5x scaling;
+// the 960 px original decoded to 3.7 MB of bitmap for the sidebar.
 const logoUrl = new URL('./logo-96.png', import.meta.url).href;
 
 type Settings = { runtime_path: string; model_path: string; mmproj_path: string; mtp: boolean; mtp_path: string; decision_mode: string; context_size: number; gpu_layers: number; device: string; split_mode: string; tensor_split: string; cpu_runtime_path: string; api_port: number; require_api_key: boolean; runtime_port: number; hf_path: string; download_transport: string; download_dir: string; library_path: string; keep_context: boolean; sha256_check: string; allow_force_fit: boolean; hide_crowded_load_warning: boolean; fall_through_to_other_instances: boolean; any_available_when_busy: string; any_available_wait_ms: number; auto_update_runtime: boolean; confirm_quit: boolean };
@@ -1287,7 +1287,7 @@ function App() {
   }, [browserLocked]);
   return <><div inert={browserLocked || undefined} aria-hidden={browserLocked || undefined} className={`app-shell ${showDownloadToast ? 'has-toast' : ''} ${showLogs ? 'logs-open' : ''}`} style={{ '--toast-h': `${toastHeight}px` } as React.CSSProperties}>
     <aside className="sidebar">
-      <div className="brand"><img className="brand-logo" src={logoUrl} width={28} height={28} alt=""/><span>noullama</span><span className="brand-tag">Beta</span></div>
+      <div className="brand"><img className="brand-logo" src={logoUrl} width={38} height={38} alt=""/><span>noullama</span><span className="brand-tag">Beta</span></div>
       <SidebarTabs tab={selectedTab} onSelect={setTab}/>
       <div className="sidebar-bottom">
         <Reveal open={loadErrors.length > 0}>{loadErrors.length > 0 && <button className="nav-item load-error-nav" title={`${loadErrors.length === 1 ? `Load error: ${loadErrors[0].name}` : `${loadErrors.length} load errors`}. Open Loading`} aria-label={`${loadErrors.length === 1 ? '1 load error' : `${loadErrors.length} load errors`}, open Loading`} onClick={() => setTab('loading')}><span className="nav-tile"><AlertCircle size={18} weight="duotone"/></span><span>{loadErrors.length === 1 ? 'Load error' : `${loadErrors.length} load errors`}</span></button>}</Reveal>
