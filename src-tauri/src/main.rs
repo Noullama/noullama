@@ -110,6 +110,7 @@ fn main() {
             hub::set_hf_token,
             hub::set_download_transport,
             hub::search_models,
+            hub::browse_models,
             hub::inspect_model,
             hub::author_avatar,
             hub::download_model,

@@ -936,6 +936,25 @@ async fn lookup_author_avatar(state: &AppState, author: &str) -> Result<Option<S
     Ok(None)
 }
 
+fn search_card(model: &Value, context_size: u32, gpu_layers: i32, hardware: &crate::hardware::Hardware) -> Value {
+    let fit = model["siblings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| {
+            file["rfilename"].as_str().is_some_and(|name| {
+                name.ends_with(".gguf")
+                    && !name.to_lowercase().contains("mmproj")
+                    && !crate::gguf::named_like_mtp_head(name)
+                    && !crate::gguf::named_like_imatrix(name)
+            })
+        })
+        .filter_map(|file| file["size"].as_u64())
+        .min()
+        .and_then(|size| crate::hardware::fit_model_bytes(size, context_size, gpu_layers, hardware));
+    json!({"id": model["id"], "downloads": model["downloads"], "likes": model["likes"], "tags": model["tags"], "fit": fit})
+}
+
 #[tauri::command]
 pub async fn search_models(
     query: String,
@@ -967,28 +986,45 @@ pub async fn search_models(
             .filter(|m| decision_metadata(m))
         {
             if !found.iter().any(|m: &Value| m["id"] == model["id"]) {
-                let fit = model["siblings"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|file| {
-                        file["rfilename"].as_str().is_some_and(|name| {
-                            name.ends_with(".gguf")
-                                && !name.to_lowercase().contains("mmproj")
-                                && !crate::gguf::named_like_mtp_head(name)
-                                && !crate::gguf::named_like_imatrix(name)
-                        })
-                    })
-                    .filter_map(|file| file["size"].as_u64())
-                    .min()
-                    .and_then(|size| {
-                        crate::hardware::fit_model_bytes(size, context_size, gpu_layers, hardware)
-                    });
-                found.push(json!({"id": model["id"], "downloads": model["downloads"], "likes": model["likes"], "tags": model["tags"], "fit": fit}));
+                found.push(search_card(model, context_size, gpu_layers, hardware));
             }
         }
     }
     Ok(Value::Array(found))
+}
+
+/// The Hub's GGUF decision-model listing (the website's
+/// library=gguf&other=decision-model filter), for browsing in-app.
+#[tauri::command]
+pub async fn browse_models(
+    context_size: u32,
+    gpu_layers: i32,
+    state: tauri::State<'_, AppState>,
+) -> Result<Value, String> {
+    let url = reqwest::Url::parse_with_params(
+        "https://huggingface.co/api/models",
+        &[
+            ("filter", "gguf"),
+            ("filter", "decision-model"),
+            ("limit", "40"),
+            ("sort", "lastModified"),
+            ("direction", "-1"),
+            ("full", "true"),
+            ("blobs", "true"),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let hardware = crate::hardware::hardware();
+    let models = hub_get(&state, url.as_str()).await?;
+    Ok(Value::Array(
+        models
+            .as_array()
+            .ok_or("Unexpected Hub response")?
+            .iter()
+            .filter(|m| decision_metadata(m))
+            .map(|m| search_card(m, context_size, gpu_layers, hardware))
+            .collect(),
+    ))
 }
 
 fn inspection_files(

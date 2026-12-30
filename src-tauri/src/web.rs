@@ -714,6 +714,12 @@ pub async fn dispatch(state: &AppState, command: &str, args: Value) -> Result<Va
             let handle = host(state)?;
             done(crate::hub::search_models(query, context_size, gpu_layers, handle.state::<AppState>()).await)
         }
+        "browse_models" => {
+            let context_size = number(&args, &["contextSize", "context_size"])?;
+            let gpu_layers = number(&args, &["gpuLayers", "gpu_layers"])?;
+            let handle = host(state)?;
+            done(crate::hub::browse_models(context_size, gpu_layers, handle.state::<AppState>()).await)
+        }
         "inspect_model" => {
             let repo = string(&args, &["repo"])?;
             let context_size: Option<u32> = opt_number(&args, &["contextSize", "context_size"])?;
