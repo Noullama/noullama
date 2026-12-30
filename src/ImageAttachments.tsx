@@ -1,6 +1,7 @@
 import { Reveal } from './Reveal';
 import React, { useRef } from 'react';
 import { ImageSquareIcon as ImagePlus } from '@phosphor-icons/react/dist/icons/ImageSquare';
+import { ArrowsClockwiseIcon as RefreshCw } from '@phosphor-icons/react/dist/icons/ArrowsClockwise';
 import { XIcon as X } from '@phosphor-icons/react/dist/icons/X';
 
 // `url` is the full data URL for sending; it stays empty while `file` is
@@ -14,6 +15,8 @@ export type PickedImage = { name: string; mime: string; data: string };
 // (WebP, AVIF, SVG) is redrawn as PNG before it is sent.
 const native = ['image/png', 'image/jpeg', 'image/gif', 'image/bmp'];
 const MAX_BYTES = 60 * 1024 * 1024;
+// Over this size the app warns once that a smaller file may be faster.
+export const LARGE_IMAGE_BYTES = 15 * 1024 * 1024;
 // Everything attached travels as base64 through IPC in one request.
 export const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
 
@@ -119,15 +122,17 @@ export async function readImages(files: Iterable<File>): Promise<Attachment[]> {
   return images;
 }
 
-export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled }: {
+export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, loading }: {
   images: Attachment[];
   onFiles: (files: File[]) => void;
   onPick?: () => void;
   onRemove: (index: number) => void;
   disabled?: boolean;
+  loading?: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
   return <div className="image-strip">
+    {loading && <div className="image-thumb image-loading" role="status" aria-label="Loading images"><RefreshCw className="spin" size={20}/></div>}
     {images.map((image, index) => <figure className="image-thumb" key={`${image.name}-${index}`} title={image.name}>
       <img src={image.thumb} alt={image.name} decoding="async"/>
       <button type="button" className="icon-button small image-remove" aria-label={`Remove ${image.name}`} onClick={() => onRemove(index)}><X size={12}/></button>

@@ -2,7 +2,7 @@ import { retainSnapshotSections, shouldScanModels } from './refresh-state.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { libraryUsesWindow, sanitizeTabOrder, moveTab, apiKeyAccessSummary, apiKeyExpiry, apiKeyExpiryOptions, apiKeyModelOptions, ALL_GPUS, CHOOSE_GPUS, chosenGpus, deviceChoice, ratioError, splitLabel, toggleGpu, enablesKeyboardFocus, instancesOf, latestOnly, matchingProbe, settingsGroupMatches, panelReplace, playModelAfterLoad, quitText, reloadSlot } from './ui-state.ts';
+import { libraryUsesWindow, sanitizeTabOrder, moveTab, apiKeyAccessSummary, apiKeyExpiry, apiKeyExpiryOptions, apiKeyModelOptions, ALL_GPUS, CHOOSE_GPUS, chosenGpus, deviceChoice, ratioError, splitLabel, toggleGpu, enablesKeyboardFocus, instancesOf, latestOnly, matchingProbe, settingsGroupMatches, panelReplace, playModelAfterLoad, quitText, reloadSlot, cleanNoticeText } from './ui-state.ts';
 
 const file = '/models/acme/qwen.gguf';
 const first = { id: 'a1', slot: 1, path: file };
@@ -305,6 +305,12 @@ test('local scans follow Models visibility, newly completed downloads, and folde
   assert.equal(shouldScanModels(other, finished), true);
   assert.equal(shouldScanModels(finished, other), false);
   assert.equal(shouldScanModels(other, { ...other, folder: '/other' }), true);
+});
+
+test('notice text is cleaned of stray whitespace and invisible characters', () => {
+  assert.equal(cleanNoticeText('  Something failed. \n\n\n  '), 'Something failed.');
+  assert.equal(cleanNoticeText('line one  \nline two\t\n'), 'line one\nline two');
+  assert.equal(cleanNoticeText('\u200bBad\ufeff thing\r\nnext\u0007'), 'Bad thing\nnext');
 });
 
 test('the Library mounts the full list below 60 models', () => {

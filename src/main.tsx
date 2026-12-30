@@ -6,12 +6,13 @@ import { SegmentedControl } from './SegmentedControl';
 import { ApiKeys } from './ApiKeys';
 import { PendingActions, equalJson, retainEqual, retainSnapshotSections, shouldScanModels, usePageVisible } from './refresh-state';
 import { MemoryWarningDialog, type CrowdedWarning } from './MemoryWarningDialog';
+import { LargeImageDialog } from './LargeImageDialog';
 import React, { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { backendConnected, invoke, isTauri, isWebUi, listen, openUrl, WEB_DISABLED_EVENT, WEB_RESTORED_EVENT } from './backend';
 import { Toggle } from './Toggle';
 import { ModelDetails, type MemoryUse } from './ModelDetails';
-import { ImageAttachments, MAX_TOTAL_BYTES, attachmentUrl, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
+import { ImageAttachments, LARGE_IMAGE_BYTES, MAX_TOTAL_BYTES, attachmentUrl, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
 import { PulseIcon as Activity } from '@phosphor-icons/react/dist/icons/Pulse';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { DownloadSimpleIcon as ArrowDownToLine } from '@phosphor-icons/react/dist/icons/DownloadSimple';
@@ -143,6 +144,8 @@ const pages: Record<string, [string, string]> = {
 };
 const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
+const LARGE_IMAGE_HINT_KEY = 'noullama.largeImageWarningDismissed';
+const largeImageHintDismissed = () => { try { return localStorage.getItem(LARGE_IMAGE_HINT_KEY) === '1'; } catch { return false; } };
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 // File sizes in the model and Hub lists: sub-GB files (a few MB) would round
 // to 0.00 GB, so they are shown in MB instead.
@@ -234,6 +237,8 @@ function App() {
   const setContent = stateDraft.set;
   const [stateMode, setStateMode] = useState<'text' | 'json'>('text');
   const [images, setImages] = useState<Attachment[]>([]);
+  const [addingImages, setAddingImages] = useState(0);
+  const [largeImageHint, setLargeImageHint] = useState(false);
   const currentImages = useRef(images);
   const imageClearCount = useRef(0);
   const [dropping, setDropping] = useState(false);
@@ -652,12 +657,23 @@ function App() {
   }
   async function readAndAddImages(read: () => Promise<Attachment[]>) {
     const clearCount = imageClearCount.current;
-    const added = await read();
-    if (!added.length || clearCount !== imageClearCount.current) return;
-    const next = [...currentImages.current, ...added];
-    const total = next.reduce((sum, image) => sum + image.bytes, 0);
-    if (total > MAX_TOTAL_BYTES) throw new Error('These images add up to more than 60 MB. Remove some or use smaller files.');
-    replaceImages(next);
+    setAddingImages(count => count + 1);
+    try {
+      const added = await read();
+      if (!added.length || clearCount !== imageClearCount.current) return;
+      const next = [...currentImages.current, ...added];
+      const total = next.reduce((sum, image) => sum + image.bytes, 0);
+      if (total > MAX_TOTAL_BYTES) throw new Error('These images add up to more than 60 MB. Remove some or use smaller files.');
+      replaceImages(next);
+      if (!largeImageHintDismissed() && added.some(image => image.bytes > LARGE_IMAGE_BYTES)) setLargeImageHint(true);
+    } finally {
+      setAddingImages(count => Math.max(0, count - 1));
+    }
+  }
+  function closeLargeImageHint(dontShowAgain: boolean) {
+    setLargeImageHint(false);
+    if (!dontShowAgain) return;
+    try { localStorage.setItem(LARGE_IMAGE_HINT_KEY, '1'); } catch { /* not kept; the hint shows again next time */ }
   }
   function addImages(files: File[]) {
     if (files.length) void readAndAddImages(() => readImages(files)).catch(e => setNotice({ text: errorText(e), error: true }));
@@ -1319,7 +1335,7 @@ function App() {
             <PlaygroundSubscriber store={stateDraft}>{content => {
               const jsonError = validateDraft(content);
               return <>
-            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={setContent}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => setContent(e.target.value)}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onPick={tauriDesktop ? pickImages : undefined} onRemove={index => { replaceImages(currentImages.current.filter((_, i) => i !== index)); }} disabled={isBusy('pick-images')}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); clearImages(); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
+            <section className={`panel state-panel ${dropping ? 'dropping' : ''}`} onDragOver={event => { if (!visionLoaded || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); setDropping(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false); }} onDrop={event => { if (!visionLoaded) return; event.preventDefault(); setDropping(false); addImages([...event.dataTransfer.files]); }}><div className="panel-heading"><span><Terminal size={16}/> State <span className="muted normal-weight">The content to evaluate</span></span><SegmentedControl label="State format"><button className={stateMode === 'text' ? 'on' : ''} aria-pressed={stateMode === 'text'} onClick={() => switchStateMode('text')}>Text</button><button className={stateMode === 'json' ? 'on' : ''} aria-pressed={stateMode === 'json'} onClick={() => switchStateMode('json')}>JSON</button></SegmentedControl></div>{stateMode === 'json' ? <div className="state-json"><JsonEditor label="State JSON" value={content} onChange={setContent}/></div> : <textarea aria-label="State content" value={content} spellCheck={false} placeholder={visionLoaded ? 'Content to evaluate, or leave empty to ask about the images only…' : 'Content to evaluate…'} onPaste={event => { const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/')); if (visionLoaded && files.length) { if (!event.clipboardData.types.includes('text/plain')) event.preventDefault(); addImages(files); } }} onChange={e => setContent(e.target.value)}/>}<Reveal open={visionLoaded}>{visionLoaded && <ImageAttachments images={images} onFiles={addImages} onPick={tauriDesktop ? pickImages : undefined} onRemove={index => { replaceImages(currentImages.current.filter((_, i) => i !== index)); }} loading={addingImages > 0} disabled={isBusy('pick-images') || addingImages > 0}/>}</Reveal><div className="state-footer"><span>{content.length.toLocaleString()} characters<span className="separator">/</span>{stateMode === 'text' ? 'Plain text' : 'Structured JSON'}{visionLoaded && images.length > 0 && <><span className="separator">/</span>{images.length} {images.length === 1 ? 'image' : 'images'}</>}</span><div className="state-run"><button className="ghost" onClick={() => { setContent(''); clearImages(); setResult(null); setResultCopyOpen(false); }}>Clear</button><button className="primary" {...busyButton(isBusy('decide'), !!jsonError || !!questionError || !ready)} onClick={run}>{showBusy('decide') ? <RefreshCw className="spin" size={15}/> : <Play size={15}/>} {showBusy('decide') ? 'Deciding…' : 'Run decision'}</button></div></div></section>
             <Reveal open={jsonError || !ready} swapKey={String(!!jsonError)}>{(jsonError || !ready) && <p className="run-hint">{jsonError ? <span className="invalid">{jsonError}</span> : 'Load a model to run a decision.'}</p>}</Reveal>
               </>;
             }}</PlaygroundSubscriber>
@@ -1604,6 +1620,7 @@ function App() {
     <MemoryWarningDialog warning={crowdedWarning} pending={isBusy('memory-warning', 'start')} hide={hideCrowded} onHide={setHideCrowded}
       onCancel={() => void action('memory-warning', async () => { if (hideCrowded) await invoke('set_memory_preference', { key: 'hide_crowded_load_warning', value: true }); setCrowdedWarning(null); })}
       onEject={id => { void (async () => { try { if (hideCrowded) await invoke('set_memory_preference', { key: 'hide_crowded_load_warning', value: true }); const replace = crowdedWarning?.replace ?? null; setCrowdedWarning(null); await loadSelected({ replace, ejectOther: id }); } catch (e) { setNotice({ text: errorText(e), error: true }); } })(); }}/>
+    <LargeImageDialog open={largeImageHint} onClose={closeLargeImageHint}/>
     {updates && <UpdatesDialog open={updatesOpen} view={{ ...updates, ...preferenceWrites.drafts.prefs }} onClose={() => setUpdatesOpen(false)} onCheck={() => { void updateCommand('check_for_update'); }} onInstall={() => { void updateCommand('install_update'); }} onPrefs={changeUpdatePrefs} prefsSaving={!!preferenceWrites.drafts.prefs}/>}
     <DeletePresetDialog name={presetToDelete?.name ?? null} pending={isBusy('preset')} onCancel={() => setPresetToDelete(null)} onConfirm={() => { if (presetToDelete) void trashPreset(presetToDelete.id); }}/>
     <DiscardPresetDialog open={pendingPreset !== null} pending={isBusy('preset')} onCancel={() => setPendingPreset(null)} onConfirm={() => { const id = pendingPreset; setPendingPreset(null); if (id) selectPreset(id); }}/>
