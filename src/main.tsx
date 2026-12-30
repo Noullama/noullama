@@ -11,7 +11,7 @@ import { createRoot } from 'react-dom/client';
 import { backendConnected, invoke, isTauri, isWebUi, listen, openUrl, WEB_DISABLED_EVENT, WEB_RESTORED_EVENT } from './backend';
 import { Toggle } from './Toggle';
 import { ModelDetails, type MemoryUse } from './ModelDetails';
-import { ImageAttachments, MAX_TOTAL_BYTES, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
+import { ImageAttachments, MAX_TOTAL_BYTES, attachmentUrl, readImages, readPickedImages, type Attachment, type PickedImage } from './ImageAttachments';
 import { PulseIcon as Activity } from '@phosphor-icons/react/dist/icons/Pulse';
 import { WarningCircleIcon as AlertCircle } from '@phosphor-icons/react/dist/icons/WarningCircle';
 import { DownloadSimpleIcon as ArrowDownToLine } from '@phosphor-icons/react/dist/icons/DownloadSimple';
@@ -765,7 +765,7 @@ function App() {
   }
   async function run() {
     await action('decide', async () => {
-      const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: images.map(image => image.url) } : {}) };
+      const payload = { ...buildRequest(questions, stateDraft.get(), stateMode), ...(visionLoaded && images.length ? { images: await Promise.all(images.map(attachmentUrl)) } : {}) };
       const start = performance.now();
       const response = await invoke<Result>('decide', { payload, model: activeInstance?.id ?? null });
       setElapsed(performance.now() - start); setResult(response); setResultCopyOpen(false);
