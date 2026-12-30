@@ -1343,7 +1343,7 @@ html.web-locked .app-shell, html.web-locked .app-shell * { overflow-y: hidden !i
 .panel.library-entry { overflow: visible; }
 
 .memory-dialog { width: min(540px, calc(100vw - 40px)); }
-.memory-dialog label { flex-direction: row; justify-content: center; align-items: center; gap: var(--space-2); margin-top: 18px; font-size: 13px; }
+.memory-dialog label, .large-image-dialog label { flex-direction: row; justify-content: center; align-items: center; gap: var(--space-2); margin-top: 18px; font-size: 13px; }
 .memory-dialog .quit-dialog-actions { flex-wrap: wrap; }
 
 /* Settings layout (SettingsLayout.tsx): titled sections of even rows. Each
