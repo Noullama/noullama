@@ -1352,6 +1352,7 @@ function App() {
               {hubRow('recommended', 'LiquidAI/d1-2B-GGUF', <>1.92B</>, null)}
               {hubRow('recommended', 'dbirks/NVIDIA-Nemotron-3.5-Decision-8B-GGUF', <>8B</>, null)}
               {hubRow('recommended', 'fxoz/pplx-decider-flash-v1.3-GGUF', <>4.84B</>, null)}
+              {hubRow('recommended', 'h2oai/h2o-lightning-4b-gguf', <>4B</>, null)}
               <div className="hf-card">
                 <strong className="auth-heading"><HuggingFaceLogo size={16}/>{session?.authenticated ? `Connected as ${session.account}` : 'Hugging Face'}</strong>
                 <p>{session && !session.cli_available ? 'hf CLI not found. Install it or set the executable path in Runtime.' : session?.authenticated ? 'Downloads use your Hugging Face session.' : 'Public models work without signing in. Uses HF_TOKEN or your hf auth login session.'}</p>
