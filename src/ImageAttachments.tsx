@@ -132,11 +132,11 @@ export function ImageAttachments({ images, onFiles, onPick, onRemove, disabled, 
 }) {
   const input = useRef<HTMLInputElement>(null);
   return <div className="image-strip">
-    {loading && <div className="image-thumb image-loading" role="status" aria-label="Loading images"><RefreshCw className="spin" size={20}/></div>}
     {images.map((image, index) => <figure className="image-thumb" key={`${image.name}-${index}`} title={image.name}>
       <img src={image.thumb} alt={image.name} decoding="async"/>
       <button type="button" className="icon-button small image-remove" aria-label={`Remove ${image.name}`} onClick={() => onRemove(index)}><X size={12}/></button>
     </figure>)}
+    {loading && <div className="image-thumb image-loading" role="status" aria-label="Loading images"><RefreshCw className="spin" size={20}/></div>}
     <button type="button" className="image-add" disabled={disabled} onClick={onPick ?? (() => input.current?.click())}><ImagePlus size={18}/><span>{images.length ? 'Add more' : 'Add images'}</span></button>
     <Reveal open={!images.length}>{!images.length && <small>Or drop or paste images here. They are sent with the state.</small>}</Reveal>
     {!onPick && <input ref={input} type="file" accept="image/*" multiple hidden onChange={event => {
