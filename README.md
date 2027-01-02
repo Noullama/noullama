@@ -261,4 +261,4 @@ cargo test --manifest-path src-tauri/Cargo.toml \
 
 ## License
 
-Noullama is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). The Python client in `python/` is MIT-licensed. See also the [trademark policy](TRADEMARK.md). Copyright (C) 2026 parasite6.
+Noullama is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). The Python client in `python/` is MIT-licensed. See also the [trademark policy](TRADEMARK.md). Copyright (C) 2026-2027 parasite6.
